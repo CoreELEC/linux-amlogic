@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * TurboSight TBS 5530  driver
  *
@@ -9,7 +10,6 @@
  *
  */
 
-#include <linux/version.h>
 #include "tbs5530.h"
 #include "cxd2878.h"
 #include "m88rs6060.h"
@@ -20,15 +20,13 @@
 
 struct tbs5530_state {
 	struct i2c_client *i2c_client_demod;
-	struct i2c_client *i2c_client_tuner; 
-	u32 last_key_pressed;
 };
 
 
 /* debug */
 static int dvb_usb_tbs5530_debug;
 module_param_named(debug, dvb_usb_tbs5530_debug, int, 0644);
-MODULE_PARM_DESC(debug, "set debugging level (1=info 2=xfer (or-able))." 
+MODULE_PARM_DESC(debug, "set debugging level (1=info 2=xfer (or-able))."
 							DVB_USB_DEBUG_STATUS);
 
 DVB_DEFINE_MOD_OPT_ADAPTER_NR(adapter_nr);
@@ -58,7 +56,7 @@ static int tbs5530_op_rw(struct usb_device *dev, u8 request, u16 value,
 }
 
 /* I2C */
-static int tbs5530_i2c_transfer(struct i2c_adapter *adap, 
+static int tbs5530_i2c_transfer(struct i2c_adapter *adap,
 					struct i2c_msg msg[], int num)
 {
 	struct dvb_usb_device *d = i2c_get_adapdata(adap);
@@ -135,7 +133,7 @@ static int tbs5530_read_mac_address(struct dvb_usb_device *d, u8 mac[6])
 				eepromline[i%16] = ibuf[0];
 				eeprom[i] = ibuf[0];
 			}
-			
+
 			if ((i % 16) == 15) {
 				deb_xfer("%02x: ", i - 15);
 				debug_dump(eepromline, 16, deb_xfer);
@@ -143,11 +141,11 @@ static int tbs5530_read_mac_address(struct dvb_usb_device *d, u8 mac[6])
 	}
 	memcpy(mac, eeprom + 16, 6);
 	return 0;
-};
+}
 
 static struct dvb_usb_device_properties tbs5530_properties;
 static struct cxd2878_config tbs5530_cfg = {
-	
+
 		.addr_slvt = 0x64,
 		.xtal      = SONY_DEMOD_XTAL_24000KHz,
 		.tuner_addr = 0x60,
@@ -159,8 +157,8 @@ static struct cxd2878_config tbs5530_cfg = {
 		.ts_valid = 0,
 		.atscCoreDisable = 0,
 		.lock_flag = 1,
-		.write_properties = NULL, 
-		.read_properties = NULL,	
+		.write_properties = NULL,
+		.read_properties = NULL,
 	};
 
 
@@ -173,10 +171,10 @@ static int tbs5530_sat_streaming_ctrl(struct dvb_usb_adapter*adap,int onoff) //f
 	buf[1] = 1;
 	tbs5530_op_rw(d->udev, 0x8a, 0, 0,
 			buf, 2, tbs5530_WRITE_MSG);
-			
+
 	return 0;
 }
-static int tbs5530_ter_cable_streaming_ctrl(struct dvb_usb_adapter*adap,int onoff)//for open dvbt/c ts 
+static int tbs5530_ter_cable_streaming_ctrl(struct dvb_usb_adapter*adap,int onoff)//for open dvbt/c ts
 {
 	struct dvb_usb_device *d = adap->dev;
 	u8 buf[20];
@@ -184,7 +182,7 @@ static int tbs5530_ter_cable_streaming_ctrl(struct dvb_usb_adapter*adap,int onof
 	buf[1] = 0;
 	tbs5530_op_rw(d->udev, 0x8a, 0, 0,
 			buf, 2, tbs5530_WRITE_MSG);
-			
+
 	return 0;
 }
 static int tbs5530_frontend_cxd2878_attach(struct dvb_usb_adapter *adap)
@@ -200,9 +198,9 @@ static int tbs5530_frontend_cxd2878_attach(struct dvb_usb_adapter *adap)
 	if(adap->fe_adap[0].fe!=NULL){
 		strscpy(adap->fe_adap[0].fe->ops.info.name,d->props.devices[0].name,60);
 		strcat(adap->fe_adap[0].fe->ops.info.name," DVB-T/T2/C/C2,ISDB-T/C,ATSC1.0");
-		return 0;		
+		return 0;
 		}
-	
+
 //	strscpy(adap->fe_adap[0].fe->ops.info.name,d->props.devices[0].name,52);
 
 //	strscpy(adap->fe_adap[0].fe2->ops.info.name,d->props.devices[0].name,52);
@@ -210,7 +208,7 @@ static int tbs5530_frontend_cxd2878_attach(struct dvb_usb_adapter *adap)
 
 	return -EIO;
 }
-static int tbs5930_frontend_m88rs6060_attach(struct dvb_usb_adapter *adap)
+static int tbs5530_frontend_m88rs6060_attach(struct dvb_usb_adapter *adap)
 {
 	struct dvb_usb_device *d = adap->dev;
 	struct i2c_client *client;
@@ -245,7 +243,7 @@ static int tbs5930_frontend_m88rs6060_attach(struct dvb_usb_adapter *adap)
 	}
 
 
-	
+
 	buf[0] = 0;
 	buf[1] = 0;
 	tbs5530_op_rw(d->udev, 0xb7, 0, 0,
@@ -255,7 +253,7 @@ static int tbs5930_frontend_m88rs6060_attach(struct dvb_usb_adapter *adap)
 	tbs5530_op_rw(d->udev, 0x8a, 0, 0,
 			buf, 2, tbs5530_WRITE_MSG);
 	msleep(10);
-	
+
 	strscpy(adap->fe_adap[1].fe->ops.info.name,d->props.devices[0].name,52);
 	strcat(adap->fe_adap[1].fe->ops.info.name," DVB-S/S2/S2X");
 	return 0;
@@ -356,7 +354,7 @@ static struct dvb_usb_device_properties tbs5530_properties = {
 				}
 			},
 		},{
-			.frontend_attach = tbs5930_frontend_m88rs6060_attach,
+			.frontend_attach = tbs5530_frontend_m88rs6060_attach,
 			.streaming_ctrl = tbs5530_sat_streaming_ctrl,
 			.tuner_attach = NULL,
 			.stream = {
@@ -369,11 +367,11 @@ static struct dvb_usb_device_properties tbs5530_properties = {
 					}
 				}
 			},
-		
+
 		}
 
 		},
-		
+
 	}},
 
 	.num_device_descs = 1,

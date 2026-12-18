@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 #ifndef _TBS5530_H_
 #define _TBS5530_H_
 
