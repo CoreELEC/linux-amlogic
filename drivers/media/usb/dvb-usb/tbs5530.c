@@ -14,6 +14,8 @@
 #include "cxd2878.h"
 #include "m88rs6060.h"
 
+#define TBS5530_FIRMWARE "dvb-usb-id5530.fw"
+
 #define tbs5530_READ_MSG 0
 #define tbs5530_WRITE_MSG 1
 
@@ -343,7 +345,7 @@ static int tbs5530_load_firmware(struct usb_device *dev,
 static struct dvb_usb_device_properties tbs5530_properties = {
 	.caps = DVB_USB_IS_AN_I2C_ADAPTER,
 	.usb_ctrl = DEVICE_SPECIFIC,
-	.firmware = "dvb-usb-id5530.fw",
+	.firmware = TBS5530_FIRMWARE,
 	.size_of_priv = sizeof(struct tbs5530_state),
 	.no_reconnect = 1,
 
@@ -460,3 +462,4 @@ MODULE_AUTHOR("Davin  <Davin@tbsdtv.com>");
 MODULE_DESCRIPTION("TurboSight TBS 5530 driver");
 MODULE_VERSION("1.0");
 MODULE_LICENSE("GPL");
+MODULE_FIRMWARE(TBS5530_FIRMWARE);
