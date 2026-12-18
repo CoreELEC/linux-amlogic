@@ -1,4 +1,4 @@
-//SPX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Montage Technology M88rs6060 demodulator and tuner drivers
  * some code form m88ds3103
@@ -77,7 +77,7 @@ static u16 mes_loge[] = {
 	34340, 34657
 };
 
-static  struct MT_FE_PLS_INFO mPLSInfoTable[] = 
+static  struct MT_FE_PLS_INFO mPLSInfoTable[] =
  {
  //   PLS Code,   Valid,  DVB Type, 		  Mod Mode, 			  Code Rate,			  Pilot,  Dummy Frames,  Frame Length
 	 {0x00, 	  TRUE,   MtFeType_DvbS2,	  MtFeModMode_Undef,	  MtFeCodeRate_Undef,	  FALSE,  TRUE, 		 0},
@@ -1080,13 +1080,13 @@ static int m88rs6060_fireware_download(struct m88rs6060_dev *dev, u8 reg,
 {
 	struct i2c_adapter *i2c = dev->base->i2c;
 	int ret;
-    	u8 buf[70];
-    	struct i2c_msg msg = {
+	u8 buf[70];
+	struct i2c_msg msg = {
 		.addr = dev->config.demod_adr,.flags = 0,.buf = buf,.len =
 		    len + 1
 	};
 
-    	buf[0] = reg;
+	buf[0] = reg;
 	memcpy(&buf[1], data, len);
 
 	ret = i2c_transfer(i2c, &msg, 1);
@@ -1403,17 +1403,17 @@ static void rs6060_wakeup(struct m88rs6060_dev *dev)
 static void m88rs6060_hard_rest(struct m88rs6060_dev *dev)
 {
 	unsigned val;
-	
+
 	rs6060_set_reg(dev, 0x04, 0x01);
 	rs6060_set_reg(dev, 0x04, 0x00);
 
 	regmap_read(dev->regmap, 0x04, &val);
 	val&=~0x01;
 	regmap_write(dev->regmap, 0x04,val);
-	
+
 	msleep(1);
 	rs6060_wakeup(dev);
-	
+
 
 	regmap_read(dev->regmap, 0x08, &val);
 	regmap_write(dev->regmap, 0x08, (val | 0x01));
@@ -1432,7 +1432,7 @@ static void m88rs6060_hard_rest(struct m88rs6060_dev *dev)
 	msleep(1);
 	regmap_read(dev->regmap, 0x08, &val);
 	regmap_write(dev->regmap, 0x8, (val | 0x1));
-	
+
 	return;
 }
 
@@ -1964,7 +1964,7 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 		dev->config.LED_switch(i2c,2);  //
 				
 	mutex_lock(&dev->base->i2c_mutex);
-	
+
 	symbol_rate_KSs = c->symbol_rate / 1000;
 	realFreq = c->frequency;
 	/*reset */
@@ -2106,7 +2106,7 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 	if (ret)
 		goto err;
 
-	
+
 //	ret = regmap_write(dev->regmap, 0xfe, 0xe1);
 //	if (ret)
 //		goto err;
@@ -2198,7 +2198,7 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 	return 0;
 
  err:
- 	mutex_unlock(&dev->base->i2c_mutex);
+	mutex_unlock(&dev->base->i2c_mutex);
 	dev_dbg(&i2c->dev, "failed = %d", ret);
 	return ret;
 }
@@ -2212,7 +2212,6 @@ static int m88rs6060_init(struct dvb_frontend *fe)
 {
 	struct i2c_client *client = fe->demodulator_priv;
 	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
-	struct i2c_adapter *i2c = dev->base->i2c;
 	struct dtv_frontend_properties *c = &fe->dtv_property_cache;
 
 	/*warm state */
@@ -2257,7 +2256,7 @@ static int m88rs6060_get_channel_info(struct m88rs6060_dev *dev,
 	if((tmp&0x08)==0x08){    //dvbs2 signal
 
 		p_info->type = MtFeType_DvbS2;
-		
+
 		regmap_write(dev->regmap,0x8a,0x01);
 		regmap_read(dev->regmap,0x17,&val_0x17);
 		p_info->is_dummy_frame = (val_0x17&0x40)?true:false;
@@ -2270,11 +2269,11 @@ static int m88rs6060_get_channel_info(struct m88rs6060_dev *dev,
 		    case 3: p_info->mod_mode = MtFeModMode_32Apsk; break;
 		    case 4: p_info->mod_mode = MtFeModMode_64Apsk; break;
 		    case 5: p_info->mod_mode = MtFeModMode_128Apsk; break;
-		    case 6: 
+		    case 6:
 		    case 7: p_info->mod_mode = MtFeModMode_256Apsk; break;
-		    case 0: 
+		    case 0:
 			default: p_info->mod_mode = MtFeModMode_Qpsk; break;
-		
+
 		}
 		p_info->iVcmCycle = val_0x18 &0x1F;
 		regmap_read(dev->regmap,0x19,&ucPLSCode);
@@ -2298,7 +2297,7 @@ static int m88rs6060_get_channel_info(struct m88rs6060_dev *dev,
 		}
 
 		regmap_read(dev->regmap,0x89,&tmp);
-		p_info->is_spectrum_inv = 
+		p_info->is_spectrum_inv =
 			((tmp&0x80)!=0)? MtFeSpectrum_Inversion: MtFeSpectrum_Normal;
 
 		regmap_read(dev->regmap,0x76,&tmp);
@@ -2309,7 +2308,7 @@ static int m88rs6060_get_channel_info(struct m88rs6060_dev *dev,
 				case 1 : p_info->roll_off = MtFeRollOff_0p10;break;
 				case 2 : p_info->roll_off = MtFeRollOff_0p05;break;
 				default : p_info->roll_off = MtFeRollOff_Undef;break;
-				
+
 			}
 		}else{    //dvbs2
 				switch(tmp){
@@ -2317,7 +2316,7 @@ static int m88rs6060_get_channel_info(struct m88rs6060_dev *dev,
 				case 1 : p_info->roll_off = MtFeRollOff_0p25;break;
 				case 2 : p_info->roll_off = MtFeRollOff_0p20;break;
 				default : p_info->roll_off = MtFeRollOff_Undef;break;
-				
+
 			}
 			}
 	}
@@ -2337,7 +2336,7 @@ static int m88rs6060_get_channel_info(struct m88rs6060_dev *dev,
 		}
 		p_info->is_pilot_on = false;
 		regmap_read(dev->regmap,0xe0,&tmp);
-		p_info->is_spectrum_inv = 
+		p_info->is_spectrum_inv =
 			((tmp&0x40)!=0)? MtFeSpectrum_Inversion: MtFeSpectrum_Normal;
 		p_info->roll_off = MtFeRollOff_0p35;
 		p_info->is_dummy_frame = false;
@@ -2362,7 +2361,7 @@ static int rs6060_select_xm(struct m88rs6060_dev*dev,u32 *xm_KHz)
 						   };
 
 
-	
+
 	m88rs6060_get_sym_rate(dev,&symbol_rate);
 	xm_cnt = sizeof(xm_list_KHz) / sizeof(u32);
 	xm_cnt /= 3;
@@ -2450,19 +2449,19 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 		}
 		switch(p_info.code_rate)
 		{
-			case MtFeCodeRate_1_4:		input_datarate = locked_sym_rate_KSs*mod_fac/8/4;		break;
-			case MtFeCodeRate_1_3:		input_datarate = locked_sym_rate_KSs*mod_fac/8/3;		break;
-			case MtFeCodeRate_2_5:		input_datarate = locked_sym_rate_KSs*mod_fac*2/8/5;		break;
-			case MtFeCodeRate_1_2:		input_datarate = locked_sym_rate_KSs*mod_fac/8/2;		break;
-			case MtFeCodeRate_3_5:		input_datarate = locked_sym_rate_KSs*mod_fac*3/8/5;		break;
-			case MtFeCodeRate_2_3:		input_datarate = locked_sym_rate_KSs*mod_fac*2/8/3;		break;
-			case MtFeCodeRate_3_4:		input_datarate = locked_sym_rate_KSs*mod_fac*3/8/4;		break;
-			case MtFeCodeRate_4_5:		input_datarate = locked_sym_rate_KSs*mod_fac*4/8/5;		break;
-			case MtFeCodeRate_5_6:		input_datarate = locked_sym_rate_KSs*mod_fac*5/8/6;		break;
-			case MtFeCodeRate_8_9:		input_datarate = locked_sym_rate_KSs*mod_fac*8/8/9;		break;
+			case MtFeCodeRate_1_4:		input_datarate = locked_sym_rate_KSs*mod_fac/8/4;	break;
+			case MtFeCodeRate_1_3:		input_datarate = locked_sym_rate_KSs*mod_fac/8/3;	break;
+			case MtFeCodeRate_2_5:		input_datarate = locked_sym_rate_KSs*mod_fac*2/8/5;	break;
+			case MtFeCodeRate_1_2:		input_datarate = locked_sym_rate_KSs*mod_fac/8/2;	break;
+			case MtFeCodeRate_3_5:		input_datarate = locked_sym_rate_KSs*mod_fac*3/8/5;	break;
+			case MtFeCodeRate_2_3:		input_datarate = locked_sym_rate_KSs*mod_fac*2/8/3;	break;
+			case MtFeCodeRate_3_4:		input_datarate = locked_sym_rate_KSs*mod_fac*3/8/4;	break;
+			case MtFeCodeRate_4_5:		input_datarate = locked_sym_rate_KSs*mod_fac*4/8/5;	break;
+			case MtFeCodeRate_5_6:		input_datarate = locked_sym_rate_KSs*mod_fac*5/8/6;	break;
+			case MtFeCodeRate_8_9:		input_datarate = locked_sym_rate_KSs*mod_fac*8/8/9;	break;
 			case MtFeCodeRate_9_10:		input_datarate = locked_sym_rate_KSs*mod_fac*9/8/10;	break;
-			case MtFeCodeRate_5_9:		input_datarate = locked_sym_rate_KSs*mod_fac*5/8/9;		break;
-			case MtFeCodeRate_7_9:		input_datarate = locked_sym_rate_KSs*mod_fac*7/8/9;		break;
+			case MtFeCodeRate_5_9:		input_datarate = locked_sym_rate_KSs*mod_fac*5/8/9;	break;
+			case MtFeCodeRate_7_9:		input_datarate = locked_sym_rate_KSs*mod_fac*7/8/9;	break;
 			case MtFeCodeRate_4_15:		input_datarate = locked_sym_rate_KSs*mod_fac*4/8/15;	break;
 			case MtFeCodeRate_7_15:		input_datarate = locked_sym_rate_KSs*mod_fac*7/8/15;	break;
 			case MtFeCodeRate_8_15:		input_datarate = locked_sym_rate_KSs*mod_fac*8/8/15;	break;
@@ -2481,7 +2480,7 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 			case MtFeCodeRate_31_45:	input_datarate = locked_sym_rate_KSs*mod_fac*31/8/45;	break;
 			case MtFeCodeRate_32_45:	input_datarate = locked_sym_rate_KSs*mod_fac*32/8/45;	break;
 			case MtFeCodeRate_77_90:	input_datarate = locked_sym_rate_KSs*mod_fac*77/8/90;	break;
-			default:					input_datarate = locked_sym_rate_KSs*mod_fac*2/8/3;		break;
+			default:			input_datarate = locked_sym_rate_KSs*mod_fac*2/8/3;	break;
 
 		}
 
@@ -2552,12 +2551,12 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 	else{    //dvbs
 	  mod_fac = 2;
 	  switch(p_info.code_rate){
-	  	case MtFeCodeRate_1_2:		input_datarate = locked_sym_rate_KSs*mod_fac/2/8;		break;
+		case MtFeCodeRate_1_2:		input_datarate = locked_sym_rate_KSs*mod_fac/2/8;		break;
 		case MtFeCodeRate_2_3:		input_datarate = locked_sym_rate_KSs*mod_fac*2/3/8;		break;
 		case MtFeCodeRate_3_4:		input_datarate = locked_sym_rate_KSs*mod_fac*3/4/8;		break;
 		case MtFeCodeRate_5_6:		input_datarate = locked_sym_rate_KSs*mod_fac*5/6/8;		break;
 		case MtFeCodeRate_7_8:		input_datarate = locked_sym_rate_KSs*mod_fac*7/8/8;		break;
-		default:		input_datarate = locked_sym_rate_KSs*mod_fac*3/4/8;		break;
+		default:			input_datarate = locked_sym_rate_KSs*mod_fac*3/4/8;		break;
 	  }
 		rs6060_get_ts_mclk(dev,&Mclk_KHz);
 
@@ -2578,7 +2577,7 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 				regmap_write(dev->regmap,0x0a,0x01);
 			else
 				regmap_write(dev->regmap,0x0a,0x00);
-			
+
 		  }else{
 				iSerialMclkHz = input_datarate*46/5;
 				input_datarate = input_datarate *105/100;
@@ -2612,10 +2611,10 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 				val = (tmp1 >>2)&0x0f;
 				regmap_update_bits(dev->regmap,0xfe,0x0f,val);
 				val = (u8)(((tmp1&0x3)<<6)|tmp2);
-				regmap_write(dev->regmap,0xea,val);		
+				regmap_write(dev->regmap,0xea,val);
 			}
 	}
-	return 0;	
+	return 0;
 }
 static int m88rs6060_read_status(struct dvb_frontend *fe,
 				 enum fe_status *status)
@@ -2864,10 +2863,10 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 	c->post_bit_count.len = 1;
 	
 	mutex_unlock(&dev->base->i2c_mutex);
-	
+
 	return 0;
  err:
- 	mutex_unlock(&dev->base->i2c_mutex);
+	mutex_unlock(&dev->base->i2c_mutex);
 	dev_dbg(&i2c->dev, "failed=%d\n", ret);
 	return ret;
 }
@@ -2921,7 +2920,7 @@ static int m88rs6060_set_voltage(struct dvb_frontend*fe,
 	u8 utmp;
 	bool voltage_sel, lnb_power;
 
-	
+
 	switch(voltage){
 		case SEC_VOLTAGE_18:
 			voltage_sel = 1;
@@ -2929,11 +2928,11 @@ static int m88rs6060_set_voltage(struct dvb_frontend*fe,
 			break;
 		case SEC_VOLTAGE_13:
 			voltage_sel = 0;
-			lnb_power = 1;		
+			lnb_power = 1;
 			break;
 		case SEC_VOLTAGE_OFF:
 			voltage_sel = 0;
-			lnb_power = 0;		
+			lnb_power = 0;
 			break;
 	}
 	utmp = lnb_power << 1 | voltage_sel << 0;
@@ -2945,7 +2944,7 @@ static int m88rs6060_set_voltage(struct dvb_frontend*fe,
 err:
 	dev_dbg(&i2c->dev, "failed=%d\n", ret);
 	return ret;
-	
+
 }
 
 static int m88rs6060_set_tone(struct dvb_frontend *fe,
@@ -3204,26 +3203,26 @@ static int m88rs6060_get_frontend(struct dvb_frontend *fe, struct dtv_frontend_p
         }
          switch(p_info.code_rate)
 		{
-			case MtFeCodeRate_1_4:		p->fec_inner = FEC_1_4; break;
-			case MtFeCodeRate_1_3:		p->fec_inner = FEC_1_3;	break;
-			case MtFeCodeRate_2_5:		p->fec_inner = FEC_2_5;	break;
-			case MtFeCodeRate_1_2:		p->fec_inner = FEC_1_2;	break;
-			case MtFeCodeRate_3_5:		p->fec_inner = FEC_3_5;	break;
-			case MtFeCodeRate_2_3:		p->fec_inner = FEC_2_3;	break;
-			case MtFeCodeRate_3_4:		p->fec_inner = FEC_3_4;	break;
-			case MtFeCodeRate_4_5:		p->fec_inner = FEC_4_5;	break;
-			case MtFeCodeRate_5_6:		p->fec_inner = FEC_5_6;	break;
-			case MtFeCodeRate_7_8:          p->fec_inner = FEC_7_8; break;
-			case MtFeCodeRate_8_9:		p->fec_inner = FEC_8_9;	break;
-			case MtFeCodeRate_9_10:	p->fec_inner = FEC_9_10;	break;
-			case MtFeCodeRate_5_9:		p->fec_inner = FEC_5_9;	break;
-			case MtFeCodeRate_7_9:		p->fec_inner = FEC_7_9;	break;
-			case MtFeCodeRate_4_15:	p->fec_inner = FEC_4_15;	break;
-			case MtFeCodeRate_7_15:	p->fec_inner = FEC_7_15;	break;
-			case MtFeCodeRate_8_15:	p->fec_inner = FEC_8_15;	break;
+			case MtFeCodeRate_1_4:		p->fec_inner = FEC_1_4; 	break;
+			case MtFeCodeRate_1_3:		p->fec_inner = FEC_1_3;		break;
+			case MtFeCodeRate_2_5:		p->fec_inner = FEC_2_5;		break;
+			case MtFeCodeRate_1_2:		p->fec_inner = FEC_1_2;		break;
+			case MtFeCodeRate_3_5:		p->fec_inner = FEC_3_5;		break;
+			case MtFeCodeRate_2_3:		p->fec_inner = FEC_2_3;		break;
+			case MtFeCodeRate_3_4:		p->fec_inner = FEC_3_4;		break;
+			case MtFeCodeRate_4_5:		p->fec_inner = FEC_4_5;		break;
+			case MtFeCodeRate_5_6:		p->fec_inner = FEC_5_6;		break;
+			case MtFeCodeRate_7_8:          p->fec_inner = FEC_7_8; 	break;
+			case MtFeCodeRate_8_9:		p->fec_inner = FEC_8_9;		break;
+			case MtFeCodeRate_9_10:		p->fec_inner = FEC_9_10;	break;
+			case MtFeCodeRate_5_9:		p->fec_inner = FEC_5_9;		break;
+			case MtFeCodeRate_7_9:		p->fec_inner = FEC_7_9;		break;
+			case MtFeCodeRate_4_15:		p->fec_inner = FEC_4_15;	break;
+			case MtFeCodeRate_7_15:		p->fec_inner = FEC_7_15;	break;
+			case MtFeCodeRate_8_15:		p->fec_inner = FEC_8_15;	break;
 			case MtFeCodeRate_11_15:	p->fec_inner = FEC_11_15;	break;
 			case MtFeCodeRate_13_18:	p->fec_inner = FEC_13_18;	break;
-			case MtFeCodeRate_9_20:	p->fec_inner = FEC_9_20;	break;
+			case MtFeCodeRate_9_20:		p->fec_inner = FEC_9_20;	break;
 			case MtFeCodeRate_11_20:	p->fec_inner = FEC_11_20;	break;
 			case MtFeCodeRate_23_36:	p->fec_inner = FEC_23_36;	break;
 			case MtFeCodeRate_25_36:	p->fec_inner = FEC_25_36;	break;
@@ -3241,19 +3240,19 @@ static int m88rs6060_get_frontend(struct dvb_frontend *fe, struct dtv_frontend_p
 		p->pilot = p_info.is_pilot_on ? PILOT_ON : PILOT_OFF;
 		switch(p_info.roll_off){
 		   case MtFeRollOff_0p35:
-		   		p->rolloff = ROLLOFF_35;break;
+				p->rolloff = ROLLOFF_35;break;
 		   case MtFeRollOff_0p25:
-		   		p->rolloff = ROLLOFF_25;break;		   		
+				p->rolloff = ROLLOFF_25;break;
 		   case MtFeRollOff_0p20:
-		   		p->rolloff = ROLLOFF_20;break;
+				p->rolloff = ROLLOFF_20;break;
 		   case MtFeRollOff_0p15:
-		   		p->rolloff = ROLLOFF_15;break;
+				p->rolloff = ROLLOFF_15;break;
 		   case MtFeRollOff_0p10:
-		   		p->rolloff = ROLLOFF_10;break;
+				p->rolloff = ROLLOFF_10;break;
 		   case MtFeRollOff_0p05:
-		   		p->rolloff = ROLLOFF_5;break;
-		   	default:
-		   		p->rolloff = ROLLOFF_AUTO;break;		   				   				   				
+				p->rolloff = ROLLOFF_5;break;
+			default:
+				p->rolloff = ROLLOFF_AUTO;break;
 		}
 		p->inversion = (p_info.is_spectrum_inv -1) ?INVERSION_ON : INVERSION_OFF;
 
@@ -3356,7 +3355,7 @@ static int m88rs6060_ready(struct m88rs6060_dev *dev)
 	const struct firmware *firmware;
 	const char *name = M88RS6060_FIRMWARE;
 	unsigned val;
-		
+
 	dev_dbg(&dev->base->i2c->dev, "%s", __func__);
 
 	/*
@@ -3442,12 +3441,12 @@ static int m88rs6060_ready(struct m88rs6060_dev *dev)
  err:
 	dev_dbg(&i2c->dev, "failed=%d\n", ret);
 	return ret;
-	
+
 }
 static struct m88rs6060_base*match_base(struct i2c_adapter*i2c,u8 adr)
 {
 	struct m88rs6060_base*p;
-	
+
 	list_for_each_entry(p,&m88rs6060list,m88rs6060list)
 		if(p->i2c == i2c)  // for two adapter in same i2c.
 			return p;
@@ -3519,7 +3518,7 @@ static int m88rs6060_probe(struct i2c_client *client)
 			goto err_kfree;
 		base->i2c = client->adapter;
 		base->count = 1;
-		base->adr = client->addr;		
+		base->adr = client->addr;
 		mutex_init(&base->i2c_mutex);
 		list_add(&base->m88rs6060list,&m88rs6060list);
 		dev->base= base;
@@ -3533,7 +3532,7 @@ static int m88rs6060_probe(struct i2c_client *client)
 	/*check demod i2c */
 	ret = regmap_read(dev->regmap, 0x00, &tmp);
 	if (ret)
-		goto err_regmap_exit;	
+		goto err_regmap_exit;
 	if (tmp != 0xe2)
 	{
 		ret = -ENODEV;
@@ -3608,7 +3607,7 @@ static int m88rs6060_probe(struct i2c_client *client)
 	}
  err_kfree:
 	kfree(dev);
-	
+
 	dev_warn(&client->dev, "probe failed = %d\n", ret);
 	return ret;
 }
@@ -3616,12 +3615,12 @@ static int m88rs6060_probe(struct i2c_client *client)
 static void m88rs6060_remove(struct i2c_client *client)
 {
 	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
-	
+
 	dev_dbg(&client->dev, "\n");
 
 	dev->base->count --;
 	if(dev->base->count==0)
-	{	
+	{
 		list_del(&dev->base->m88rs6060list);
 		kfree(dev->base);	 
 	}

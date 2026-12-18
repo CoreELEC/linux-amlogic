@@ -1,7 +1,7 @@
-//SPX-License-Identifier: GPL-2.0-or-later
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * Montage Technology M88rs6060 demodulator and tuner drivers
- * some code form 
+ * some code form
  * Copyright (c) 2021 Davin zhang <Davin@tbsdtv.com> www.Turbosight.com
  *
 */
@@ -13,7 +13,7 @@
 #define MT_FE_MCLK_KHZ   96000
 
 /*
-* 
+*
 */
 
 enum m88rs6060_ts_mode {
@@ -56,7 +56,7 @@ enum MT_FE_ROLL_OFF {
 	MtFeRollOff_Undef =
 	    0, MtFeRollOff_0p35, MtFeRollOff_0p25, MtFeRollOff_0p20,
 	    MtFeRollOff_0p15, MtFeRollOff_0p10, MtFeRollOff_0p05
-} MT_FE_ROLL_OFF;
+};
 
 enum MT_FE_SPECTRUM_MODE {
 	MtFeSpectrum_Undef = 0, MtFeSpectrum_Normal, MtFeSpectrum_Inversion
@@ -122,17 +122,17 @@ struct m88rs6060_cfg {
 	u32 clk;
 	u16 i2c_wr_max;
 	u8 envelope_mode;	//for diseqc   default 0
-	//0x11 or 0x12 0x11 : there is only one i2c_STOP flag. 0x12 ther are two I2C_STOP flag.        
+	//0x11 or 0x12 0x11 : there is only one i2c_STOP flag. 0x12 ther are two I2C_STOP flag.
 	u8 repeater_value;
-	bool disable_22k; //for 6909se tuner 1,3,5,7 
+	bool disable_22k; //for 6909se tuner 1,3,5,7
 	u8 num; // for ci setting;
 	bool HAS_CI; // for 6910se ci
-	
+
 	int clk_port; //for si5351
 
 	int (*SetCIClock)(struct i2c_adapter *i2c, int tuner);  //set the CI clock for 6910se
 	void (*SetTimes)(struct i2c_adapter * i2c, int tuner,int times);
-	
+
 	void (*write_properties)(struct i2c_adapter * i2c, u8 reg, u32 buf);
 	void (*read_properties)(struct i2c_adapter * i2c, u8 reg, u32 * buf);
 	void (*write_eeprom) (struct i2c_adapter *i2c,u8 reg, u8 buf);
@@ -140,7 +140,7 @@ struct m88rs6060_cfg {
 	/*rf switch for 6590se 5590*/
 	void (*RF_switch)(struct i2c_adapter * i2c,u8 rf_in,u8 flag);
 	void (*TS_switch)(struct i2c_adapter * i2c,u8 flag);  //5590
-	void (*LED_switch)(struct i2c_adapter * i2c,u8 flag); //5590	
+	void (*LED_switch)(struct i2c_adapter * i2c,u8 flag); //5590
 };
 
 #endif
