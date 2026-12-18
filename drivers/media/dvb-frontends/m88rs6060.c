@@ -1,34 +1,19 @@
-//SPX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Montage Technology M88rs6060 demodulator and tuner drivers
  * some code form m88ds3103
  * Copyright (c) 2021 Davin zhang <Davin@tbsdtv.com> www.Turbosight.com
  *
 */
-#include <media/dvb_math.h>
 
 #include "m88rs6060_priv.h"
 #include <linux/mutex.h>
+#include <linux/math64.h>
+#include <media/dvb_math.h>
 #define HWTUNE
 
 static LIST_HEAD(m88rs6060list);
-static LIST_HEAD(si5351list);
-struct si5351_base{
-	struct list_head si5351list;
-	struct i2c_adapter *i2c_si5351;	// i2c
-	struct mutex i2c_mutex_ci;
-
-	u32	count;
-	int clk_port;
-};
-
-//for CI
-struct si5351_priv{
-	struct si5351_base *base1;
-	int clk_port;
-	u32 plla_freq;
-	u32 pllb_freq;
-};
+static DEFINE_MUTEX(m88rs6060_list_mutex);
 struct m88rs6060_base{
 	struct list_head m88rs6060list;
 	struct mutex i2c_mutex;
@@ -53,21 +38,16 @@ struct m88rs6060_dev {
 	u32 frequecy;    //khz
 	u64 post_bit_error;
 	u64 post_bit_count;
+	u32 pre_bit_error;	/* latest BER sample only (see read_status) */
+	u32 pre_bit_count;
+	unsigned long stats_next;	/* next time CNR/BER are read */
+	unsigned long gain_next;	/* next time the tuner gain is read */
+	s32 gain;			/* last tuner gain, 0.01 dB */
+	bool gain_valid;
+	s32 cnr_avg;			/* smoothed CNR, 0.001 dB */
+	bool cnr_avg_valid;
 	struct m88rs6060_base *base;
-	struct si5351_priv *priv;
-	bool newTP;
 
-};
-
-static u16 mes_log10[] = {
-	0, 3010, 4771, 6021, 6990, 7781, 8451, 9031, 9542, 10000,
-	10414, 10792, 11139, 11461, 11761, 12041, 12304, 12553, 12788, 13010,
-	13222, 13424, 13617, 13802, 13979, 14150, 14314, 14472, 14624, 14771,
-	14914, 15052, 15185, 15315, 15441, 15563, 15682, 15798, 15911, 16021,
-	16128, 16232, 16335, 16435, 16532, 16628, 16721, 16812, 16902, 16990,
-	17076, 17160, 17243, 17324, 17404, 17482, 17559, 17634, 17709, 17782,
-	17853, 17924, 17993, 18062, 18129, 18195, 18261, 18325, 18388, 18451,
-	18513, 18573, 18633, 18692, 18751, 18808, 18865, 18921, 18976, 19031
 };
 
 static u16 mes_loge[] = {
@@ -77,7 +57,7 @@ static u16 mes_loge[] = {
 	34340, 34657
 };
 
-static  struct MT_FE_PLS_INFO mPLSInfoTable[] = 
+static  struct MT_FE_PLS_INFO mPLSInfoTable[] =
  {
  //   PLS Code,   Valid,  DVB Type, 		  Mod Mode, 			  Code Rate,			  Pilot,  Dummy Frames,  Frame Length
 	 {0x00, 	  TRUE,   MtFeType_DvbS2,	  MtFeModMode_Undef,	  MtFeCodeRate_Undef,	  FALSE,  TRUE, 		 0},
@@ -345,667 +325,6 @@ static  struct MT_FE_PLS_INFO mPLSInfoTable[] =
 	 {0xFF, 	  FALSE,  MtFeType_DvbS2X,	  MtFeModMode_Undef,	  MtFeCodeRate_Undef,	  TRUE,   FALSE,		 0}
  };
 
-static int si5351_write(struct si5351_priv *priv,u8 reg,u8 data)
-{
-	struct i2c_adapter *i2c = priv->base1->i2c_si5351;
-	u8 buf[] = { reg, data };
-	u8 val;
-	int ret;
-	struct i2c_msg msg = {
-		.addr = SI5351_BUS_BASE_ADDR,.flags = 0,.buf = buf,.len = 2
-	};
-
-	ret = i2c_transfer(i2c, &msg, 1);
-	if (ret != 1) {
-		dev_err(&i2c->dev,
-			"si5351(ret=%i, reg=0x%02x, value=0x%02x)\n",
-			 ret, reg, data);
-		return -EREMOTEIO;
-	}	
-	return 0;
-}
-
-static int si5351_write_bulk(struct si5351_priv *priv,u8 reg, u8 len,u8*data)
-
-{
-	struct i2c_adapter *i2c = priv->base1->i2c_si5351;
-	u8 buf[80];
-	u8 val;
-	int ret;
-
-	 buf[0] = reg;
-	 memcpy(&buf[1],data,len);
-	 
-	 struct i2c_msg msg = {
-		.addr = SI5351_BUS_BASE_ADDR,.flags = 0,.buf = buf,.len = len+1
-		};
-
-	 ret = i2c_transfer(i2c, &msg, 1);
-	 if (ret != 1) {
-		dev_err(&i2c->dev,
-			"si5351(ret=%i, reg=0x%02x, value=0x%02x)\n",
-			 ret, reg, data);
-		return -EREMOTEIO;
-		}	
-	 return 0;
-}
-
-static u8 si5351_read(struct si5351_priv *priv,u8 reg,u8 *data)
-
-{
-	struct i2c_adapter *i2c = priv->base1->i2c_si5351;
-	int ret;
-	unsigned val;
-	u8 b0[] = { reg };
-	struct i2c_msg msg[] = {
-		{
-		 .addr = SI5351_BUS_BASE_ADDR,
-		 .flags = 0,
-		 .buf = b0,
-		 .len = 1},
-		{
-		 .addr = SI5351_BUS_BASE_ADDR,
-		 .flags = I2C_M_RD,
-		 .buf = data,
-		 .len = 1}
-	};
-
-	ret = i2c_transfer(i2c, msg, 2);
-	if (ret != 2) {
-		dev_err(&i2c->dev, "si5351 (ret=%d, reg=0x%02x)\n",
-			 ret, reg);
-		return -EREMOTEIO;
-	}
-
-	dev_dbg(&i2c->dev, "si5351 reg 0x%02x, value 0x%02x\n",
-		 reg, *data);
-
-
-	return 0;
-}
-
-/*
- * Calculate best rational approximation for a given fraction
- * taking into account restricted register size, e.g. to find
- * appropriate values for a pll with 5 bit denominator and
- * 8 bit numerator register fields, trying to set up with a
- * frequency ratio of 3.1415, one would say:
- *
- * rational_best_approximation(31415, 10000,
- *              (1 << 8) - 1, (1 << 5) - 1, &n, &d);
- *
- * you may look at given_numerator as a fixed point number,
- * with the fractional part size described in given_denominator.
- *
- * for theoretical background, see:
- * http://en.wikipedia.org/wiki/Continued_fraction
- */
-static void rational_best_approximation(
-        unsigned long given_numerator, unsigned long given_denominator,
-        unsigned long max_numerator, unsigned long max_denominator,
-        unsigned long *best_numerator, unsigned long *best_denominator)
-{
-
-	unsigned long n, d, n0, d0, n1, d1;
-	n = given_numerator;
-	d = given_denominator;
-	n0 = d1 = 0;
-	n1 = d0 = 1;
-	for (;;) {
-		unsigned long t, a;
-		if ((n1 > max_numerator) || (d1 > max_denominator)) {
-			n1 = n0;
-			d1 = d0;
-			break;
-		}
-		if (d == 0)
-			break;
-
-		t = d;
-		a = n / d;
-		d = n % d;
-		n = t;
-		t = n0 + a * n1;
-		n0 = n1;
-		n1 = t;
-		t = d0 + a * d1;
-		d0 = d1;
-		d1 = t;
-	}
-
-	*best_numerator = n1;
-	*best_denominator = d1;
-}
-
-static u32 pll_calc(u32 freq, struct Si5351RegSet *reg, int correction)
-
-{
-
-	u32 ref_freq = SI5351_XTAL_FREQ;
-	u32 rfrac, denom, a,  p1, p2, p3;
-	unsigned long b, c;
-	u64 lltmp;
-
-	/* Factor calibration value into nominal crystal frequency */
-	/* Measured in parts-per-ten million */
-	ref_freq += (u32)((correction / 10000000) * ref_freq);
-
-	/* PLL bounds checking */
-	if (freq < SI5351_PLL_VCO_MIN)
-		freq = SI5351_PLL_VCO_MIN;
-	if (freq > SI5351_PLL_VCO_MAX)
-		freq = SI5351_PLL_VCO_MAX;
-
-	/* Determine integer part of feedback equation */
-	a = freq / ref_freq;
-	if (a < SI5351_PLL_A_MIN)
-		freq = ref_freq * SI5351_PLL_A_MIN;
-	if (a > SI5351_PLL_A_MAX)
-		freq = ref_freq * SI5351_PLL_A_MAX;
-
-	/* find best approximation for b/c = fVCO mod fIN */
-	denom = 1000L * 1000L;
-	lltmp = freq % ref_freq;
-	lltmp *= denom;
-	do_div(lltmp, ref_freq);
-	rfrac = (u32)lltmp;
-
-	b = 0;
-	c = 1;
-	if (rfrac)
-		rational_best_approximation(rfrac, denom, \
-				    SI5351_PLL_B_MAX, SI5351_PLL_C_MAX, &b, &c);
-
-	/* calculate parameters */
-	p3  = c;
-	p2  = (128 * b) % c;
-	p1  = 128 * a;
-	p1 += (128 * b / c);
-	p1 -= 512;
-
-	/* recalculate rate by fIN * (a + b/c) */
-	lltmp  = ref_freq;
-	lltmp *= b;
-	do_div(lltmp, c);
-
-	freq  = (u32)lltmp;
-	freq += ref_freq * a;
-
-	reg->p1 = p1;
-	reg->p2 = p2;
-	reg->p3 = p3;
-
-	return freq;
-}
-/*
- * si5351_set_pll(uint32_t pll_freq, enum si5351_pll target_pll)
- *
- * Set the specified PLL to a specific oscillation frequency
- *
- * pll_freq - Desired PLL frequency
- * target_pll - Which PLL to set
- *     (use the si5351_pll enum)
- */
-void si5351_set_pll(struct si5351_priv *priv,u32 pll_freq, enum si5351_pll target_pll)
-{
-
-	struct Si5351RegSet pll_reg;
-
-	pll_calc(pll_freq, &pll_reg, 0);
-	/* Derive the register values to write */
-	/* Prepare an array for parameters to be written to */
-
-	u8 params[30];
-	u8 i = 0;
-	u8 temp;
-
-	/* Registers 26-27 */
-	temp = ((pll_reg.p3 >> 8) & 0xFF);
-	params[i++] = temp;
-
-	temp = (u8)(pll_reg.p3  & 0xFF);
-	params[i++] = temp;
-
-	/* Register 28 */
-	temp = (u8)((pll_reg.p1 >> 16) & 0x03);
-	params[i++] = temp;
-
-	/* Registers 29-30 */
-	temp = (u8)((pll_reg.p1 >> 8) & 0xFF);
-	params[i++] = temp;
-
-	temp = (u8)(pll_reg.p1  & 0xFF);
-	params[i++] = temp;
-
-	/* Register 31 */
-	temp = (u8)((pll_reg.p3 >> 12) & 0xF0);
-	temp += (u8)((pll_reg.p2 >> 16) & 0x0F);
-	params[i++] = temp;
-
-	/* Registers 32-33 */
-	temp = (u8)((pll_reg.p2 >> 8) & 0xFF);
-	params[i++] = temp;
-
-	temp = (u8)(pll_reg.p2  & 0xFF);
-	params[i++] = temp;
-
-	/* Write the parameters */
-	if(target_pll == SI5351_PLLA)
-	{
-		si5351_write_bulk(priv,SI5351_PLLA_PARAMETERS, i + 1, params);
-	}
-	else if(target_pll == SI5351_PLLB)
-	{
-		si5351_write_bulk(priv,SI5351_PLLB_PARAMETERS, i + 1, params);
-	}
-
-}
-
-/*
- * si5351_clock_enable(enum si5351_clock clk, uint8_t enable)
- *
- * Enable or disable a chosen clock
- * clk - Clock output
- *   (use the si5351_clock enum)
- * enable - Set to 1 to enable, 0 to disable
- */
-static void si5351_clock_enable(struct si5351_priv *priv,enum si5351_clock clk, u8 enable)
-{
-
-	u8 reg_val;
-
-	if(si5351_read(priv,SI5351_OUTPUT_ENABLE_CTRL, &reg_val) != 0)
-	{
-		return;
-	}
-
-	if(enable == 1)
-	{
-		reg_val &= ~(1<<(u8)clk);
-	}
-	else
-	{
-		reg_val |= (1<<(u8)clk);
-	}
-
-	si5351_write(priv,SI5351_OUTPUT_ENABLE_CTRL, reg_val);
-
-}
-
-/*
- * si5351_drive_strength(enum si5351_clock clk, enum si5351_drive drive)
- *
- * Sets the drive strength of the specified clock output
- *
- * clk - Clock output
- *   (use the si5351_clock enum)
- * drive - Desired drive level
- *   (use the si5351_drive enum)
- */
-static void si5351_drive_strength(struct si5351_priv *priv, enum si5351_clock clk, enum si5351_drive drive)
-{
-	u8 reg_val;
-
-	const u8 mask = 0x03;
-
-	if(si5351_read(priv,SI5351_CLK0_CTRL + (u8)clk, &reg_val) != 0)
-	{
-		return;
-	}
-
-	switch(drive)
-	{
-	case SI5351_DRIVE_2MA:
-		reg_val &= ~(mask);
-		reg_val |= 0x00;
-		break;
-	case SI5351_DRIVE_4MA:
-		reg_val &= ~(mask);
-		reg_val |= 0x01;
-		break;
-	case SI5351_DRIVE_6MA:
-		reg_val &= ~(mask);
-		reg_val |= 0x02;
-		break;
-	case SI5351_DRIVE_8MA:
-		reg_val &= ~(mask);
-		reg_val |= 0x03;
-		break;
-	default:
-		break;
-	}
-
-	si5351_write(priv,SI5351_CLK0_CTRL + (u8)clk, reg_val);
-}
-
-
-static u32 multisynth_calc(u32 freq, struct Si5351RegSet *reg)
-{
-	u32 pll_freq;
-	u64 lltmp;
-	u32 a, b, c, p1, p2, p3;
-	u8 divby4;
-
-	/* Multisynth bounds checking */
-	if (freq > SI5351_MULTISYNTH_MAX_FREQ)
-		freq = SI5351_MULTISYNTH_MAX_FREQ;
-	if (freq < SI5351_MULTISYNTH_MIN_FREQ)
-		freq = SI5351_MULTISYNTH_MIN_FREQ;
-
-	divby4 = 0;
-	if (freq > SI5351_MULTISYNTH_DIVBY4_FREQ)
-		divby4 = 1;
-
-	/* Find largest integer divider for max */
-	/* VCO frequency and given target frequency */
-	if (divby4 == 0)
-	{
-		lltmp = SI5351_PLL_VCO_MAX;
-		do_div(lltmp, freq);
-		a = (u32)lltmp;
-	}
-	else
-		a = 4;
-
-	b = 0;
-	c = 1;
-	pll_freq = a * freq;
-
-	/* Recalculate output frequency by fOUT = fIN / (a + b/c) */
-	lltmp  = pll_freq;
-	lltmp *= c;
-	do_div(lltmp, a * c + b);
-	freq  = (unsigned long)lltmp;
-
-	/* Calculate parameters */
-	if (divby4)
-	{
-		p3 = 1;
-		p2 = 0;
-		p1 = 0;
-	}
-	else
-	{
-		p3  = c;
-		p2  = (128 * b) % c;
-		p1  = 128 * a;
-		p1 += (128 * b / c);
-		p1 -= 512;
-	}
-
-	reg->p1 = p1;
-	reg->p2 = p2;
-	reg->p3 = p3;
-
-	return pll_freq;
-
-}
-
-static u32 multisynth_recalc(u32 freq, u32 pll_freq, struct Si5351RegSet *reg)
-{
-
-	u64 lltmp;
-	u32 rfrac, denom, a, p1, p2, p3;
-	unsigned long b,c;
-	u8 divby4;
-
-	/* Multisynth bounds checking */
-	if (freq > SI5351_MULTISYNTH_MAX_FREQ)
-		freq = SI5351_MULTISYNTH_MAX_FREQ;
-	if (freq < SI5351_MULTISYNTH_MIN_FREQ)
-		freq = SI5351_MULTISYNTH_MIN_FREQ;
-
-	divby4 = 0;
-	if (freq > SI5351_MULTISYNTH_DIVBY4_FREQ)
-		divby4 = 1;
-
-	/* Determine integer part of feedback equation */
-	a = pll_freq / freq;
-	/* TODO: not sure this is correct */
-	if (a < SI5351_MULTISYNTH_A_MIN)
-		freq = pll_freq / SI5351_MULTISYNTH_A_MIN;
-	if (a > SI5351_MULTISYNTH_A_MAX)
-		freq = pll_freq / SI5351_MULTISYNTH_A_MAX;
-
-	/* find best approximation for b/c */
-	denom = 1000L * 1000L;
-	lltmp = pll_freq % freq;
-	lltmp *= denom;
-	do_div(lltmp, freq);
-	rfrac = (u32)lltmp;
-
-	b = 0;
-	c = 1;
-	if (rfrac)
-		rational_best_approximation(rfrac, denom,   \
-				    SI5351_MULTISYNTH_B_MAX, SI5351_MULTISYNTH_C_MAX, &b, &c);
-
-	/* Recalculate output frequency by fOUT = fIN / (a + b/c) */
-	lltmp  = pll_freq;
-	lltmp *= c;
-	do_div(lltmp, a * c + b);
-	freq  = (unsigned long)lltmp;
-
-	/* Calculate parameters */
-	if (divby4)
-	{
-		p3 = 1;
-		p2 = 0;
-		p1 = 0;
-	}
-	else
-	{
-		p3  = c;
-		p2  = (128 * b) % c;
-		p1  = 128 * a;
-		p1 += (128 * b / c);
-		p1 -= 512;
-	}
-
-	reg->p1 = p1;
-	reg->p2 = p2;
-	reg->p3 = p3;
-
-	return freq;
-}
-
-static void si5351_set_ms_source(struct si5351_priv *priv, enum si5351_clock clk,  enum si5351_pll pll)
-{
-	u8 reg_val = 0x0c;
-	u8 reg_val2;
-
-	if(si5351_read(priv,SI5351_CLK0_CTRL + (u8)clk, &reg_val2) != 0)
-	{
-		return;
-	}
-
-	if(pll == SI5351_PLLA)
-	{
-		reg_val &= ~(SI5351_CLK_PLL_SELECT);
-	}
-	else if(pll == SI5351_PLLB)
-	{
-		reg_val |= SI5351_CLK_PLL_SELECT;
-	}
-	si5351_write(priv,SI5351_CLK0_CTRL + (u8)clk, reg_val);
-
-}
-
-static void si5351_init(struct si5351_priv *priv)
-{
-	si5351_write(priv,SI5351_CRYSTAL_LOAD, SI5351_CRYSTAL_LOAD_10PF);
-	return ;
-}
-
-static void si5351_set_freq(struct si5351_priv *priv,u32 freq, u32 pll_freq, enum si5351_clock clk)
-{
-	 struct Si5351RegSet ms_reg;
-	 struct Si5351RegSet pll_reg;
-	 enum si5351_pll target_pll;
-
-	 u32 ret;
-
-	/* Calculate the synth parameters */
-	/* If pll_freq is 0, let the algorithm pick a PLL frequency */
-	if(pll_freq == 0)
-	{
-		 pll_freq = multisynth_calc(freq, &ms_reg);
-	}
-	/* TODO: bounds checking */
-	else
-	{
-		multisynth_recalc(freq, pll_freq, &ms_reg);
-	}
-	/* Determine which PLL to use */
-	/* CLK0 gets PLLA, CLK1 gets PLLB */
-	/* CLK2 gets PLLB if necessary */
-	/* Only good for Si5351A3 variant at the moment */
-	if(clk == SI5351_CLK0)
-	{
-		target_pll = SI5351_PLLA;
-		priv->plla_freq = pll_freq;
-	}
-	else if(clk == SI5351_CLK1)
-	{
-		target_pll = SI5351_PLLB;
-		priv->pllb_freq = pll_freq;
-	}
-	else
-	{
-		/* need to account for CLK2 set before CLK1 */
-		if(priv->pllb_freq == 0)
-		{
-			target_pll = SI5351_PLLB;
-			priv->pllb_freq = pll_freq;
-		}
-		else
-		{
-			target_pll = SI5351_PLLB;
-			pll_freq = priv->pllb_freq;
-			multisynth_recalc(freq, pll_freq, &ms_reg);
-		}
-	}
-
-	ret=pll_calc(pll_freq, &pll_reg, 0);
-	/* Derive the register values to write */
-	/* Prepare an array for parameters to be written to */
-	u8 params[30];
-	u8 i = 0;
-	u8 temp;
-	/* PLL parameters first */
-	if(ret== 0)
-	{
-		/* Registers 26-27 */
-		temp = ((pll_reg.p3 >> 8) & 0xFF);
-		params[i++] = temp;
-		temp = (u8)(pll_reg.p3  & 0xFF);
-		params[i++] = temp;
-
-		/* Register 28 */
-		temp = (u8)((pll_reg.p1 >> 16) & 0x03);
-		params[i++] = temp;
-
-		/* Registers 29-30 */
-		temp = (u8)((pll_reg.p1 >> 8) & 0xFF);
-		params[i++] = temp;
-		temp = (u8)(pll_reg.p1  & 0xFF);
-		params[i++] = temp;
-
-		/* Register 31 */
-		temp = (u8)((pll_reg.p3 >> 12) & 0xF0);
-		temp += (u8)((pll_reg.p2 >> 16) & 0x0F);
-		params[i++] = temp;
-
-		/* Registers 32-33 */
-		temp = (u8)((pll_reg.p2 >> 8) & 0xFF);
-		params[i++] = temp;
-
-		temp = (u8)(pll_reg.p2  & 0xFF);
-		params[i++] = temp;
-
-		/* Write the parameters */
-		if(target_pll == SI5351_PLLA)
-		{
-			si5351_write_bulk(priv,SI5351_PLLA_PARAMETERS, i + 1, params);
-		}
-		else if(target_pll == SI5351_PLLB)
-		{
-			si5351_write_bulk(priv,SI5351_PLLB_PARAMETERS, i + 1, params);
-		}
-	}
-	/* Now the multisynth parameters */
-	memset (params, 0, 30);
-	i = 0;
-
-	/* Registers 42-43 */
-	temp = (u8)((ms_reg.p3 >> 8) & 0xFF);
-	params[i++] = temp;
-
-	temp = (u8)(ms_reg.p3  & 0xFF);
-	params[i++] = temp;
-
-	/* Register 44 */
-	/* TODO: add code for output divider */
-	temp = (u8)((ms_reg.p1 >> 16) & 0x03);
-	params[i++] = temp;
-
-	/* Registers 45-46 */
-	temp = (u8)((ms_reg.p1 >> 8) & 0xFF);
-	params[i++] = temp;
-
-	temp = (u8)(ms_reg.p1  & 0xFF);
-	params[i++] = temp;
-
-	/* Register 47 */
-	temp = (u8)((ms_reg.p3 >> 12) & 0xF0);
-	temp += (u8)((ms_reg.p2 >> 16) & 0x0F);
-	params[i++] = temp;
-
-	/* Registers 48-49 */
-	temp = (u8)((ms_reg.p2 >> 8) & 0xFF);
-	params[i++] = temp;
-	temp = (u8)(ms_reg.p2  & 0xFF);
-	params[i++] = temp;
-
-	/* Write the parameters */
-	switch(clk)
-	{
-	case SI5351_CLK0:
-		si5351_write_bulk(priv,SI5351_CLK0_PARAMETERS, i + 1, params);
-		si5351_set_ms_source(priv,clk, target_pll);
-		break;
-	case SI5351_CLK1:
-		si5351_write_bulk(priv,SI5351_CLK1_PARAMETERS, i + 1, params);
-		si5351_set_ms_source(priv,clk, target_pll);
-		break;
-	case SI5351_CLK2:
-		si5351_write_bulk(priv,SI5351_CLK2_PARAMETERS, i + 1, params);
-		si5351_set_ms_source(priv,clk, target_pll);
-		break;
-	case SI5351_CLK3:
-		si5351_write_bulk(priv,SI5351_CLK3_PARAMETERS, i + 1, params);
-		si5351_set_ms_source(priv,clk, target_pll);
-		break;
-	case SI5351_CLK4:
-		si5351_write_bulk(priv,SI5351_CLK4_PARAMETERS, i + 1, params);
-		si5351_set_ms_source(priv,clk, target_pll);
-		break;
-	case SI5351_CLK5:
-		si5351_write_bulk(priv,SI5351_CLK5_PARAMETERS, i + 1, params);
-		si5351_set_ms_source(priv,clk, target_pll);
-		break;
-	case SI5351_CLK6:
-		si5351_write_bulk(priv,SI5351_CLK6_PARAMETERS, i + 1, params);
-		si5351_set_ms_source(priv,clk, target_pll);
-		break;
-	case SI5351_CLK7:
-		si5351_write_bulk(priv,SI5351_CLK7_PARAMETERS, i + 1, params);
-		si5351_set_ms_source(priv,clk, target_pll);
-		break;
-	}
-
-}
-//end
 static int rs6060_set_reg(struct m88rs6060_dev *dev, u8 reg, u8 data)
 {
 
@@ -1016,7 +335,7 @@ static int rs6060_set_reg(struct m88rs6060_dev *dev, u8 reg, u8 data)
 		.addr = dev->config.tuner_adr,.flags = 0,.buf = buf,.len = 2
 	};
 
-	val = 0x11;
+	val = dev->config.repeater_value;
 	ret = regmap_write(dev->regmap, 0x03, val);
 	if (ret)
 		dev_dbg(&dev->base->i2c->dev, "fail=%d\n", ret);
@@ -1075,25 +394,37 @@ static int rs6060_get_reg(struct m88rs6060_dev *dev, u8 reg)
 
 }
 
+/* get_reg() returns a negative errno on failure, so never store it in a u8 */
+static int rs6060_read_reg(struct m88rs6060_dev *dev, u8 reg, u8 *val)
+{
+	int ret = rs6060_get_reg(dev, reg);
+
+	if (ret < 0)
+		return ret;
+
+	*val = ret;
+	return 0;
+}
+
 static int m88rs6060_fireware_download(struct m88rs6060_dev *dev, u8 reg,
 				       const u8 * data, int len)
 {
 	struct i2c_adapter *i2c = dev->base->i2c;
 	int ret;
-    	u8 buf[70];
-    	struct i2c_msg msg = {
+	u8 buf[70];
+	struct i2c_msg msg = {
 		.addr = dev->config.demod_adr,.flags = 0,.buf = buf,.len =
 		    len + 1
 	};
 
-    	buf[0] = reg;
+	buf[0] = reg;
 	memcpy(&buf[1], data, len);
 
 	ret = i2c_transfer(i2c, &msg, 1);
 	if (ret != 1) {
 		dev_err(&i2c->dev,
 			"0x%02x (ret=%i, reg=0x%02x)\n",
-			dev->config.tuner_adr, ret, reg);
+			dev->config.demod_adr, ret, reg);
 		return -EREMOTEIO;
 	}
 
@@ -1306,6 +637,7 @@ static int m88rs6060_get_gain(struct m88rs6060_dev *dev, u32 freq_MHz,
 	s32 delta = 0;
 
 	u8 reg5a, reg5f, reg77, reg76, reg3f;
+	int r;
 	u8 reg96 = 0;
 
 	u32 PGA2_cri_GS = 46, PGA2_crf_GS = 290, TIA_GS = 290;
@@ -1323,19 +655,34 @@ static int m88rs6060_get_gain(struct m88rs6060_dev *dev, u32 freq_MHz,
 	u32 BBGS[13] =
 	    { 0, 296, 297, 295, 298, 302, 293, 292, 286, 294, 278, 298, 267 };
 
-	reg5a = rs6060_get_reg(dev, 0x5A);
-	RF_GC = reg5a & 0x0f;
+	r = rs6060_get_reg(dev, 0x5A);
+	if (r < 0)
+		return r;
+	reg5a = r;
+	RF_GC = min_t(u32, reg5a & 0x0f, ARRAY_SIZE(RFGS) - 1);
 
-	reg5f = rs6060_get_reg(dev, 0x5F);
-	IF_GC = reg5f & 0x0f;
+	r = rs6060_get_reg(dev, 0x5F);
+	if (r < 0)
+		return r;
+	reg5f = r;
+	IF_GC = min_t(u32, reg5f & 0x0f, ARRAY_SIZE(IFGS) - 1);
 
-	reg3f = rs6060_get_reg(dev, 0x3F);
+	r = rs6060_get_reg(dev, 0x3F);
+	if (r < 0)
+		return r;
+	reg3f = r;
 	TIA_GC = (reg3f >> 4) & 0x07;
 
-	reg77 = rs6060_get_reg(dev, 0x77);
-	BB_GC = (reg77 >> 4) & 0x0f;
+	r = rs6060_get_reg(dev, 0x77);
+	if (r < 0)
+		return r;
+	reg77 = r;
+	BB_GC = min_t(u32, (reg77 >> 4) & 0x0f, ARRAY_SIZE(BBGS) - 1);
 
-	reg76 = rs6060_get_reg(dev, 0x76);
+	r = rs6060_get_reg(dev, 0x76);
+	if (r < 0)
+		return r;
+	reg76 = r;
 	PGA2_GC = reg76 & 0x3f;
 	PGA2_cri = PGA2_GC >> 2;
 	PGA2_crf = PGA2_GC & 0x03;
@@ -1382,7 +729,10 @@ static int m88rs6060_get_gain(struct m88rs6060_dev *dev, u32 freq_MHz,
 		delta = 1000;
 	}
 
-	reg96 = rs6060_get_reg(dev, 0x96);
+	r = rs6060_get_reg(dev, 0x96);
+	if (r < 0)
+		return r;
+	reg96 = r;
 	BB_Power = bb_list_dBm[(reg96 >> 4) & 0x0f][reg96 & 0x0f];
 	*p_gain = Total_Gain - delta - BB_Power;
 
@@ -1403,17 +753,17 @@ static void rs6060_wakeup(struct m88rs6060_dev *dev)
 static void m88rs6060_hard_rest(struct m88rs6060_dev *dev)
 {
 	unsigned val;
-	
+
 	rs6060_set_reg(dev, 0x04, 0x01);
 	rs6060_set_reg(dev, 0x04, 0x00);
 
 	regmap_read(dev->regmap, 0x04, &val);
 	val&=~0x01;
 	regmap_write(dev->regmap, 0x04,val);
-	
+
 	msleep(1);
 	rs6060_wakeup(dev);
-	
+
 
 	regmap_read(dev->regmap, 0x08, &val);
 	regmap_write(dev->regmap, 0x08, (val | 0x01));
@@ -1432,22 +782,24 @@ static void m88rs6060_hard_rest(struct m88rs6060_dev *dev)
 	msleep(1);
 	regmap_read(dev->regmap, 0x08, &val);
 	regmap_write(dev->regmap, 0x8, (val | 0x1));
-	
+
 	return;
 }
 
-static void rs6060_select_mclk(struct m88rs6060_dev *dev, u32 freq_MHz,
-			       u32 symbol_rate)
+static int rs6060_select_mclk(struct m88rs6060_dev *dev, u32 freq_MHz,
+			      u32 symbol_rate)
 {
 	u32 adc_freq_MHz[3] = { 96, 93, 99 };
 	u8 reg16_list[3] = { 96, 92, 100 }, reg15, reg16;
+	u32 mclk = 96000;
+	int ret;
 	u32 offset_MHz[3];
 	u32 max_offset = 0;
 	int i = 0;
 	reg16 = 96;
-	dev->mclk = 96000;
 	if (symbol_rate >= 46000) {
-		dev->mclk = 99000;
+		/* high symbol rates: fixed 99 MHz ADC clock */
+		mclk = 99000;
 		reg16 = 100;
 	} else {
 		for (i = 0; i < 3; i++) {
@@ -1460,36 +812,50 @@ static void rs6060_select_mclk(struct m88rs6060_dev *dev, u32 freq_MHz,
 
 				max_offset = offset_MHz[i];
 				reg16 = reg16_list[i];
-				dev->mclk = adc_freq_MHz[i] * 1000;
+				mclk = adc_freq_MHz[i] * 1000;
 
 			}
 
 		}
-
 	}
-	reg15 = rs6060_get_reg(dev, 0x15);
-	reg15 &= ~0x1;
-	rs6060_set_reg(dev, 0x15, reg15);
-	rs6060_set_reg(dev, 0x16, reg16);
-	rs6060_set_reg(dev, 0x17, 0xc1);
-	rs6060_set_reg(dev, 0x17, 0x81);
 
+	ret = rs6060_read_reg(dev, 0x15, &reg15);
+	if (ret)
+		return ret;
+	reg15 &= ~0x1;
+
+	ret = rs6060_set_reg(dev, 0x15, reg15);
+	if (!ret)
+		ret = rs6060_set_reg(dev, 0x16, reg16);
+	if (!ret)
+		ret = rs6060_set_reg(dev, 0x17, 0xc1);
+	if (!ret)
+		ret = rs6060_set_reg(dev, 0x17, 0x81);
+	if (ret)
+		return ret;
+
+	/* only now does the driver's idea of the clock match the chip */
+	dev->mclk = mclk;
 	msleep(5);
 
-	return;
-
+	return 0;
 }
 
-static void rs6060_set_ts_mclk(struct m88rs6060_dev *dev, u32 mclk)
+static int rs6060_set_ts_mclk(struct m88rs6060_dev *dev, u32 mclk)
 {
 	u8 reg15, reg16, reg1D, reg1E, reg1F, tmp;
 	u8 sm, f0 = 0, f1 = 0, f2 = 0, f3 = 0;
 	u16 pll_div_fb, N;
 	u32 div;
+	int ret;
 
-	reg15 = rs6060_get_reg(dev, 0x15);
-	reg16 = rs6060_get_reg(dev, 0x16);
-	reg1D = rs6060_get_reg(dev, 0x1d);
+	ret = rs6060_read_reg(dev, 0x15, &reg15);
+	if (!ret)
+		ret = rs6060_read_reg(dev, 0x16, &reg16);
+	if (!ret)
+		ret = rs6060_read_reg(dev, 0x1d, &reg1D);
+	if (ret)
+		return ret;
 
 	if (dev->config.ts_mode != MtFeTsOutMode_Serial) {
 		if (reg16 == 92) {
@@ -1616,11 +982,16 @@ static void rs6060_set_ts_mclk(struct m88rs6060_dev *dev, u32 mclk)
 	reg1E = ((f3 << 4) + f2) & 0xFF;
 	reg1F = ((f1 << 4) + f0) & 0xFF;
 
-	rs6060_set_reg(dev, 0x1d, reg1D);
-	rs6060_set_reg(dev, 0x1e, reg1E);
-	rs6060_set_reg(dev, 0x1f, reg1F);
-	msleep(1);
+	ret = rs6060_set_reg(dev, 0x1d, reg1D);
+	if (!ret)
+		ret = rs6060_set_reg(dev, 0x1e, reg1E);
+	if (!ret)
+		ret = rs6060_set_reg(dev, 0x1f, reg1F);
+	if (ret)
+		return ret;
 
+	msleep(1);
+	return 0;
 }
 static int rs6060_get_ts_mclk(struct m88rs6060_dev *dev,u32*mclk )
 {
@@ -1628,15 +999,22 @@ static int rs6060_get_ts_mclk(struct m88rs6060_dev *dev,u32*mclk )
 	u8 sm, f0, f1, f2, f3;
 	u16 pll_div_fb, N;
 	u32 MCLK_KHz;
+	int ret;
 
 
 	*mclk = MT_FE_MCLK_KHZ;
 
-	reg15 = rs6060_get_reg(dev, 0x15);
-	reg16 = rs6060_get_reg(dev, 0x16);
-	reg1D = rs6060_get_reg(dev, 0x1d);
-	reg1E = rs6060_get_reg(dev, 0x1e);
-	reg1F = rs6060_get_reg(dev, 0x1f);
+	ret = rs6060_read_reg(dev, 0x15, &reg15);
+	if (!ret)
+		ret = rs6060_read_reg(dev, 0x16, &reg16);
+	if (!ret)
+		ret = rs6060_read_reg(dev, 0x1d, &reg1D);
+	if (!ret)
+		ret = rs6060_read_reg(dev, 0x1e, &reg1E);
+	if (!ret)
+		ret = rs6060_read_reg(dev, 0x1f, &reg1F);
+	if (ret)
+		return ret;
 
 	MCLK_KHz = 9000;
 	pll_div_fb = reg15 & 0x01;
@@ -1687,6 +1065,7 @@ static int rs6060_set_pll_freq(struct m88rs6060_dev *dev, u32 tuner_freq_MHz)
 	    div1p5m, lodiv_en_opt_div2;
 	u8 reg27, reg29;
 	u8 tmp;
+	int ret;
 
 	fcry_KHz = dev->config.clk / 1000;	/*tuner crycle */
 	if (fcry_KHz == 27000) {
@@ -1802,7 +1181,9 @@ static int rs6060_set_pll_freq(struct m88rs6060_dev *dev, u32 tuner_freq_MHz)
 
 	rs6060_set_reg(dev, 0x39, refDiv2);
 
-	tmp = rs6060_get_reg(dev, 0x3d);
+	ret = rs6060_read_reg(dev, 0x3d, &tmp);
+	if (ret)
+		return ret;
 	if (lodiv_en_opt_div2 == 1)
 		tmp |= 0x80;
 	else
@@ -1942,18 +1323,32 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 	u8 pls[] = { 0x1, 0, 0 }, isi;
 	u8 buf[2];
 	int i = 0, j = 0;
-	unsigned tsid[16];
+	unsigned tsid[16] = { 0 };
 	bool mis = false;
+	bool is_s2 = (c->delivery_system == SYS_DVBS2);
 
 	dev_dbg(&i2c->dev,
 		 "delivery_system=%u modulation=%u frequency=%u bandwidth_hz=%u symbol_rate=%u inversion=%u stream_id=%d\n",
 		 c->delivery_system, c->modulation, c->frequency,
 		 c->bandwidth_hz, c->symbol_rate, c->inversion, c->stream_id);
 
-	if (!dev->warm) {
-		ret = -EAGAIN;
-		goto err;
-	}
+	/* i2c_mutex is not held yet: do not go through the unlocking error path */
+	if (!dev->warm)
+		return -EAGAIN;
+
+	/* new transponder: restart the BER samples and the slow statistics */
+	dev->pre_bit_error = 0;
+	dev->pre_bit_count = 0;
+	dev->stats_next = jiffies;
+	dev->gain_next = jiffies;
+	dev->gain_valid = false;
+	dev->cnr_avg_valid = false;
+	c->pre_bit_error.len = 1;
+	c->pre_bit_error.stat[0].scale = FE_SCALE_COUNTER;
+	c->pre_bit_error.stat[0].uvalue = 0;
+	c->pre_bit_count.len = 1;
+	c->pre_bit_count.stat[0].scale = FE_SCALE_COUNTER;
+	c->pre_bit_count.stat[0].uvalue = 0;
 
 	if(dev->config.RF_switch)
 		dev->config.RF_switch(i2c,dev->config.num,0);  //
@@ -1964,7 +1359,7 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 		dev->config.LED_switch(i2c,2);  //
 				
 	mutex_lock(&dev->base->i2c_mutex);
-	
+
 	symbol_rate_KSs = c->symbol_rate / 1000;
 	realFreq = c->frequency;
 	/*reset */
@@ -1982,12 +1377,14 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 		regmap_write(dev->regmap, 0xb2, 0x0);
 	}
 	if (c->symbol_rate < 5000000) {
-		lpf_offset_KHz = 3000;
-		realFreq = c->frequency + 3000;
+		lpf_offset_KHz = FREQ_OFFSET_AT_SMALL_SYM_RATE_KHz;
+		realFreq = c->frequency + FREQ_OFFSET_AT_SMALL_SYM_RATE_KHz;
 	}
 
 	regmap_write(dev->regmap, 0x6, 0xe0);
-	rs6060_select_mclk(dev, realFreq / 1000, symbol_rate_KSs);
+	ret = rs6060_select_mclk(dev, realFreq / 1000, symbol_rate_KSs);
+	if (ret)
+		goto err;
 	if (dev->mclk == 93000)
 		regmap_write(dev->regmap, 0xa0, 0x42);
 	else if (dev->mclk == 96000)
@@ -2000,7 +1397,9 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 		regmap_write(dev->regmap, 0xa0, 0x44);
 
 	regmap_read(dev->regmap, 0xfd, &tmp);
-	rs6060_set_ts_mclk(dev, target_mclk);
+	ret = rs6060_set_ts_mclk(dev, target_mclk);
+	if (ret)
+		goto err;
 	regmap_write(dev->regmap, 0x6, 0x0);
 	msleep(10);
 
@@ -2021,10 +1420,12 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 	regmap_write(dev->regmap, 0xb2, 0x1);
 	regmap_write(dev->regmap, 0x00, 0x1);
 
-	for (i = 0; i < (sizeof(rs6060_reg_tbl_def) / 2); i++)
-		ret =
-		    regmap_write(dev->regmap, rs6060_reg_tbl_def[i].reg,
-				 rs6060_reg_tbl_def[i].val);
+	for (i = 0; i < ARRAY_SIZE(rs6060_reg_tbl_def); i++) {
+		ret = regmap_write(dev->regmap, rs6060_reg_tbl_def[i].reg,
+				   rs6060_reg_tbl_def[i].val);
+		if (ret)
+			break;
+	}
 
 	if (ret)
 		goto err;
@@ -2106,7 +1507,7 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 	if (ret)
 		goto err;
 
-	
+
 //	ret = regmap_write(dev->regmap, 0xfe, 0xe1);
 //	if (ret)
 //		goto err;
@@ -2149,16 +1550,18 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 	rs6060_set_reg(dev, 0x5c, 0xf4);
 	rs6060_set_reg(dev, 0x60, 0xcb);
 
+	/* same lock masks as read_status(), so extra status bits do not hide a lock */
+	tmp1 = 0;
 	for (i = 0; i < 150; i++) {
-		regmap_read(dev->regmap, 0x8, &tmp);
-		regmap_read(dev->regmap, 0xd, &tmp1);
+		if (regmap_read(dev->regmap, 0xd, &tmp1))
+			tmp1 = 0;
 
-		if ((tmp1 == 0x8f) || (tmp1 == 0xf7))
+		if (is_s2 ? (tmp1 & 0x8f) == 0x8f : (tmp1 & 0xf7) == 0xf7)
 			break;
 		msleep(20);
 	}
 
-	if (tmp1 == 0x8f) {
+	if (is_s2 && (tmp1 & 0x8f) == 0x8f) {
 		regmap_read(dev->regmap, 0x89, &tmp);
 		regmap_read(dev->regmap, 0xca, &tmp1);
 		tmp &= 0x80;
@@ -2171,6 +1574,9 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 		msleep(20);
 		regmap_read(dev->regmap, 0xf1, &tmp1);
 		tmp1 &= 0x1f;
+		/* the chip can report up to 31 streams, tsid[] holds 16 */
+		if (tmp1 > ARRAY_SIZE(tsid))
+			tmp1 = ARRAY_SIZE(tsid);
 		dev_dbg(&i2c->dev, "ISI cnt = %d \n", tmp1);
 		for (j = 0; j < tmp1; j++) {
 			regmap_write(dev->regmap, 0xf2, j);
@@ -2185,20 +1591,17 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 
 		if (mis)
 			regmap_write(dev->regmap, 0xf5, isi);
-		else
+		else if (tmp1 > 0)
 			regmap_write(dev->regmap, 0xf5, tsid[0]);
 	}
 
 	dev->TsClockChecked = true;
-	
-	if(dev->config.HAS_CI)
-		dev->newTP = true;
-		
+
 	mutex_unlock(&dev->base->i2c_mutex);
 	return 0;
 
  err:
- 	mutex_unlock(&dev->base->i2c_mutex);
+	mutex_unlock(&dev->base->i2c_mutex);
 	dev_dbg(&i2c->dev, "failed = %d", ret);
 	return ret;
 }
@@ -2212,7 +1615,6 @@ static int m88rs6060_init(struct dvb_frontend *fe)
 {
 	struct i2c_client *client = fe->demodulator_priv;
 	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
-	struct i2c_adapter *i2c = dev->base->i2c;
 	struct dtv_frontend_properties *c = &fe->dtv_property_cache;
 
 	/*warm state */
@@ -2251,13 +1653,13 @@ static int m88rs6060_get_sym_rate(struct m88rs6060_dev *dev,
 static int m88rs6060_get_channel_info(struct m88rs6060_dev *dev,
 						struct MT_FE_CHAN_INFO_DVBS2*p_info)
 {
-	unsigned tmp,val_0x17,val_0x18,ucPLSCode;
-	
+	unsigned tmp,val_0x17,val_0x18,ucPLSCode = 0;
+
 	regmap_read(dev->regmap,0x08,&tmp);
 	if((tmp&0x08)==0x08){    //dvbs2 signal
 
 		p_info->type = MtFeType_DvbS2;
-		
+
 		regmap_write(dev->regmap,0x8a,0x01);
 		regmap_read(dev->regmap,0x17,&val_0x17);
 		p_info->is_dummy_frame = (val_0x17&0x40)?true:false;
@@ -2270,11 +1672,11 @@ static int m88rs6060_get_channel_info(struct m88rs6060_dev *dev,
 		    case 3: p_info->mod_mode = MtFeModMode_32Apsk; break;
 		    case 4: p_info->mod_mode = MtFeModMode_64Apsk; break;
 		    case 5: p_info->mod_mode = MtFeModMode_128Apsk; break;
-		    case 6: 
+		    case 6:
 		    case 7: p_info->mod_mode = MtFeModMode_256Apsk; break;
-		    case 0: 
+		    case 0:
 			default: p_info->mod_mode = MtFeModMode_Qpsk; break;
-		
+
 		}
 		p_info->iVcmCycle = val_0x18 &0x1F;
 		regmap_read(dev->regmap,0x19,&ucPLSCode);
@@ -2298,7 +1700,7 @@ static int m88rs6060_get_channel_info(struct m88rs6060_dev *dev,
 		}
 
 		regmap_read(dev->regmap,0x89,&tmp);
-		p_info->is_spectrum_inv = 
+		p_info->is_spectrum_inv =
 			((tmp&0x80)!=0)? MtFeSpectrum_Inversion: MtFeSpectrum_Normal;
 
 		regmap_read(dev->regmap,0x76,&tmp);
@@ -2309,7 +1711,7 @@ static int m88rs6060_get_channel_info(struct m88rs6060_dev *dev,
 				case 1 : p_info->roll_off = MtFeRollOff_0p10;break;
 				case 2 : p_info->roll_off = MtFeRollOff_0p05;break;
 				default : p_info->roll_off = MtFeRollOff_Undef;break;
-				
+
 			}
 		}else{    //dvbs2
 				switch(tmp){
@@ -2317,7 +1719,7 @@ static int m88rs6060_get_channel_info(struct m88rs6060_dev *dev,
 				case 1 : p_info->roll_off = MtFeRollOff_0p25;break;
 				case 2 : p_info->roll_off = MtFeRollOff_0p20;break;
 				default : p_info->roll_off = MtFeRollOff_Undef;break;
-				
+
 			}
 			}
 	}
@@ -2337,7 +1739,7 @@ static int m88rs6060_get_channel_info(struct m88rs6060_dev *dev,
 		}
 		p_info->is_pilot_on = false;
 		regmap_read(dev->regmap,0xe0,&tmp);
-		p_info->is_spectrum_inv = 
+		p_info->is_spectrum_inv =
 			((tmp&0x40)!=0)? MtFeSpectrum_Inversion: MtFeSpectrum_Normal;
 		p_info->roll_off = MtFeRollOff_0p35;
 		p_info->is_dummy_frame = false;
@@ -2352,6 +1754,7 @@ static int rs6060_select_xm(struct m88rs6060_dev*dev,u32 *xm_KHz)
 {
 	u32 symbol_rate = 0;
 	u8 reg16;
+	int ret;
 	u32 offset_KHz[8] = {0};
 	u32 max_offset = 0;
 	u8 i, xm_line, xm_cnt = 5;
@@ -2362,7 +1765,7 @@ static int rs6060_select_xm(struct m88rs6060_dev*dev,u32 *xm_KHz)
 						   };
 
 
-	
+
 	m88rs6060_get_sym_rate(dev,&symbol_rate);
 	xm_cnt = sizeof(xm_list_KHz) / sizeof(u32);
 	xm_cnt /= 3;
@@ -2373,7 +1776,9 @@ static int rs6060_select_xm(struct m88rs6060_dev*dev,u32 *xm_KHz)
 	symbol_rate *= 110;
 	symbol_rate /= 100;
 
-	reg16 = rs6060_get_reg(dev, 0x16);
+	ret = rs6060_read_reg(dev, 0x16, &reg16);
+	if (ret)
+		return ret;
 
 	if(reg16 == 92){
 		xm_line = 1;
@@ -2417,11 +1822,12 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 {
 	struct i2c_adapter *i2c = dev->base->i2c;
 	unsigned mod_fac,tmp1,tmp2,val;
+	int ret;
 	u32 input_datarate,locked_sym_rate_KSs;
 	u32 Mclk_KHz = 96000,iSerialMclkHz;
 	u16 divid_ratio = 0;
-	struct MT_FE_CHAN_INFO_DVBS2 p_info;
-	
+	struct MT_FE_CHAN_INFO_DVBS2 p_info = {};
+
 	m88rs6060_get_sym_rate(dev,&locked_sym_rate_KSs);
 
 	regmap_read(dev->regmap,0x9d,&val);
@@ -2450,19 +1856,19 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 		}
 		switch(p_info.code_rate)
 		{
-			case MtFeCodeRate_1_4:		input_datarate = locked_sym_rate_KSs*mod_fac/8/4;		break;
-			case MtFeCodeRate_1_3:		input_datarate = locked_sym_rate_KSs*mod_fac/8/3;		break;
-			case MtFeCodeRate_2_5:		input_datarate = locked_sym_rate_KSs*mod_fac*2/8/5;		break;
-			case MtFeCodeRate_1_2:		input_datarate = locked_sym_rate_KSs*mod_fac/8/2;		break;
-			case MtFeCodeRate_3_5:		input_datarate = locked_sym_rate_KSs*mod_fac*3/8/5;		break;
-			case MtFeCodeRate_2_3:		input_datarate = locked_sym_rate_KSs*mod_fac*2/8/3;		break;
-			case MtFeCodeRate_3_4:		input_datarate = locked_sym_rate_KSs*mod_fac*3/8/4;		break;
-			case MtFeCodeRate_4_5:		input_datarate = locked_sym_rate_KSs*mod_fac*4/8/5;		break;
-			case MtFeCodeRate_5_6:		input_datarate = locked_sym_rate_KSs*mod_fac*5/8/6;		break;
-			case MtFeCodeRate_8_9:		input_datarate = locked_sym_rate_KSs*mod_fac*8/8/9;		break;
+			case MtFeCodeRate_1_4:		input_datarate = locked_sym_rate_KSs*mod_fac/8/4;	break;
+			case MtFeCodeRate_1_3:		input_datarate = locked_sym_rate_KSs*mod_fac/8/3;	break;
+			case MtFeCodeRate_2_5:		input_datarate = locked_sym_rate_KSs*mod_fac*2/8/5;	break;
+			case MtFeCodeRate_1_2:		input_datarate = locked_sym_rate_KSs*mod_fac/8/2;	break;
+			case MtFeCodeRate_3_5:		input_datarate = locked_sym_rate_KSs*mod_fac*3/8/5;	break;
+			case MtFeCodeRate_2_3:		input_datarate = locked_sym_rate_KSs*mod_fac*2/8/3;	break;
+			case MtFeCodeRate_3_4:		input_datarate = locked_sym_rate_KSs*mod_fac*3/8/4;	break;
+			case MtFeCodeRate_4_5:		input_datarate = locked_sym_rate_KSs*mod_fac*4/8/5;	break;
+			case MtFeCodeRate_5_6:		input_datarate = locked_sym_rate_KSs*mod_fac*5/8/6;	break;
+			case MtFeCodeRate_8_9:		input_datarate = locked_sym_rate_KSs*mod_fac*8/8/9;	break;
 			case MtFeCodeRate_9_10:		input_datarate = locked_sym_rate_KSs*mod_fac*9/8/10;	break;
-			case MtFeCodeRate_5_9:		input_datarate = locked_sym_rate_KSs*mod_fac*5/8/9;		break;
-			case MtFeCodeRate_7_9:		input_datarate = locked_sym_rate_KSs*mod_fac*7/8/9;		break;
+			case MtFeCodeRate_5_9:		input_datarate = locked_sym_rate_KSs*mod_fac*5/8/9;	break;
+			case MtFeCodeRate_7_9:		input_datarate = locked_sym_rate_KSs*mod_fac*7/8/9;	break;
 			case MtFeCodeRate_4_15:		input_datarate = locked_sym_rate_KSs*mod_fac*4/8/15;	break;
 			case MtFeCodeRate_7_15:		input_datarate = locked_sym_rate_KSs*mod_fac*7/8/15;	break;
 			case MtFeCodeRate_8_15:		input_datarate = locked_sym_rate_KSs*mod_fac*8/8/15;	break;
@@ -2481,24 +1887,33 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 			case MtFeCodeRate_31_45:	input_datarate = locked_sym_rate_KSs*mod_fac*31/8/45;	break;
 			case MtFeCodeRate_32_45:	input_datarate = locked_sym_rate_KSs*mod_fac*32/8/45;	break;
 			case MtFeCodeRate_77_90:	input_datarate = locked_sym_rate_KSs*mod_fac*77/8/90;	break;
-			default:					input_datarate = locked_sym_rate_KSs*mod_fac*2/8/3;		break;
+			default:			input_datarate = locked_sym_rate_KSs*mod_fac*2/8/3;	break;
 
 		}
 
-		rs6060_get_ts_mclk(dev,&Mclk_KHz);
+		ret = rs6060_get_ts_mclk(dev, &Mclk_KHz);
+		if (ret)
+			return ret;
 		if(dev->config.ts_mode==MtFeTsOutMode_Serial){
 			u32 target_mclk = Mclk_KHz;
 			input_datarate*=8;
 
 			target_mclk = input_datarate;
-			rs6060_select_xm(dev,&target_mclk);
+			ret = rs6060_select_xm(dev, &target_mclk);
+			if (ret)
+				return ret;
 			if(target_mclk != Mclk_KHz){
-				regmap_write(dev->regmap,0x06,0xe0);
-				rs6060_set_ts_mclk(dev,target_mclk);
-				regmap_write(dev->regmap,0x06,0x00);
+				regmap_write(dev->regmap, 0x06, 0xe0);
+				ret = rs6060_set_ts_mclk(dev, target_mclk);
+				/* never leave the demod held in reset */
+				regmap_write(dev->regmap, 0x06, 0x00);
+				if (ret)
+					return ret;
 			}
 
-			rs6060_get_ts_mclk(dev,&iSerialMclkHz);
+			ret = rs6060_get_ts_mclk(dev, &iSerialMclkHz);
+			if (ret)
+				return ret;
 			if(iSerialMclkHz>116000)
 				regmap_write(dev->regmap,0x0a,0x01);
 			else
@@ -2552,33 +1967,42 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 	else{    //dvbs
 	  mod_fac = 2;
 	  switch(p_info.code_rate){
-	  	case MtFeCodeRate_1_2:		input_datarate = locked_sym_rate_KSs*mod_fac/2/8;		break;
+		case MtFeCodeRate_1_2:		input_datarate = locked_sym_rate_KSs*mod_fac/2/8;		break;
 		case MtFeCodeRate_2_3:		input_datarate = locked_sym_rate_KSs*mod_fac*2/3/8;		break;
 		case MtFeCodeRate_3_4:		input_datarate = locked_sym_rate_KSs*mod_fac*3/4/8;		break;
 		case MtFeCodeRate_5_6:		input_datarate = locked_sym_rate_KSs*mod_fac*5/6/8;		break;
 		case MtFeCodeRate_7_8:		input_datarate = locked_sym_rate_KSs*mod_fac*7/8/8;		break;
-		default:		input_datarate = locked_sym_rate_KSs*mod_fac*3/4/8;		break;
+		default:			input_datarate = locked_sym_rate_KSs*mod_fac*3/4/8;		break;
 	  }
-		rs6060_get_ts_mclk(dev,&Mclk_KHz);
+		ret = rs6060_get_ts_mclk(dev, &Mclk_KHz);
+		if (ret)
+			return ret;
 
 		if(dev->config.ts_mode==MtFeTsOutMode_Serial){
 			u32 target_mclk = Mclk_KHz;
 			input_datarate*=8;
 
 		//	target_mclk = input_datarate;
-				rs6060_select_xm(dev,&target_mclk);
+				ret = rs6060_select_xm(dev, &target_mclk);
+				if (ret)
+					return ret;
 			if(target_mclk != Mclk_KHz){
-				regmap_write(dev->regmap,0x06,0xe0);
-				rs6060_set_ts_mclk(dev,target_mclk);
-				regmap_write(dev->regmap,0x06,0x00);
+				regmap_write(dev->regmap, 0x06, 0xe0);
+				ret = rs6060_set_ts_mclk(dev, target_mclk);
+				/* never leave the demod held in reset */
+				regmap_write(dev->regmap, 0x06, 0x00);
+				if (ret)
+					return ret;
 			}
 
-			rs6060_get_ts_mclk(dev,&iSerialMclkHz);
+			ret = rs6060_get_ts_mclk(dev, &iSerialMclkHz);
+			if (ret)
+				return ret;
 			if(iSerialMclkHz>116000)
 				regmap_write(dev->regmap,0x0a,0x01);
 			else
 				regmap_write(dev->regmap,0x0a,0x00);
-			
+
 		  }else{
 				iSerialMclkHz = input_datarate*46/5;
 				input_datarate = input_datarate *105/100;
@@ -2612,11 +2036,21 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 				val = (tmp1 >>2)&0x0f;
 				regmap_update_bits(dev->regmap,0xfe,0x0f,val);
 				val = (u8)(((tmp1&0x3)<<6)|tmp2);
-				regmap_write(dev->regmap,0xea,val);		
+				regmap_write(dev->regmap,0xea,val);
 			}
 	}
-	return 0;	
+	return 0;
 }
+/* BER in units of 1e-8 (errors * 1e8 / bits), used for DVBv3 and by userspace
+ * that only understands one value */
+static u32 m88rs6060_ber_1e8(u32 errors, u32 count)
+{
+	if (!count)
+		return 0;
+
+	return (u32)min_t(u64, div_u64((u64)errors * 100000000ULL, count), U32_MAX);
+}
+
 static int m88rs6060_read_status(struct dvb_frontend *fe,
 				 enum fe_status *status)
 {
@@ -2633,10 +2067,10 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 
 	*status = 0;
 
-	if (!dev->warm) {
-		ret = -EAGAIN;
-		goto err;
-	}
+	/* i2c_mutex is not held yet: do not go through the unlocking error path */
+	if (!dev->warm)
+		return -EAGAIN;
+
 	mutex_lock(&dev->base->i2c_mutex);
 	switch (c->delivery_system) {
 	case SYS_DVBS:
@@ -2672,36 +2106,51 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 		m88rs6060_set_clock_ratio(dev);
 	}
 
-	if((dev->config.HAS_CI)&&(dev->fe_status & FE_HAS_LOCK)&&(dev->newTP))
-	{
-		mutex_lock(&dev->priv->base1->i2c_mutex_ci);
-		u32 value;
-		u32 clock;
-		clock = dev->config.SetCIClock(i2c,dev->config.num);
-		value = (clock/8*204/188*25000/6)+500;
-	//	printk("clk port = %d,clock = %d,value=%d\n",dev->priv->clk_port,clock,value);
-		si5351_set_freq(dev->priv,value,0,dev->priv->clk_port);
-		mutex_unlock(&dev->priv->base1->i2c_mutex_ci);
-		dev->newTP = false;
-	}	
-	/*power of rf signal */
-	m88rs6060_get_gain(dev, c->frequency / 1000, &gain);
-	c->strength.len = 2;
-	c->strength.stat[0].scale = FE_SCALE_DECIBEL;
-	c->strength.stat[0].svalue = -gain * 10;
+	/*
+	 * Gain, CNR and BER cost a dozen i2c transfers over the USB bridge that
+	 * also carries the TS stream: read them at most once per second.
+	 */
+	if (time_before(jiffies, dev->stats_next))
+		goto stats_done;
+	dev->stats_next = jiffies + HZ;
 
-	c->strength.stat[1].scale = FE_SCALE_RELATIVE;
-	c->strength.stat[1].svalue = (100 + (-gain / 100)) * 656;
+	/*
+	 * Power of the RF signal: six tuner register reads (about 18 USB
+	 * transfers). The AGC settles once locked, so read it every 2 s then,
+	 * every second while searching/aiming, and keep the last value between.
+	 */
+	if (time_after_eq(jiffies, dev->gain_next)) {
+		if (!m88rs6060_get_gain(dev, c->frequency / 1000, &gain)) {
+			dev->gain = gain;
+			dev->gain_valid = true;
+		}
+		dev->gain_next = jiffies +
+			((dev->fe_status & FE_HAS_LOCK) ? 2 * HZ : HZ);
+	}
+
+	if (dev->gain_valid) {
+		gain = dev->gain;
+		c->strength.len = 2;
+		c->strength.stat[0].scale = FE_SCALE_DECIBEL;
+		c->strength.stat[0].svalue = -gain * 10;
+
+		c->strength.stat[1].scale = FE_SCALE_RELATIVE;
+		c->strength.stat[1].uvalue = clamp_t(s32, (100 + (-gain / 100)) * 656, 0, 0xffff);
+	} else {
+		c->strength.len = 1;
+		c->strength.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
+	}
 
 	c->cnr.len = 1;
 	c->cnr.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
 
 	if (dev->fe_status & FE_HAS_VITERBI) {
-		unsigned int cnr, noise, signal, noise_tot, signal_tot;
+		unsigned int noise, signal, noise_tot, signal_tot;
+		s32 cnr;
 
 		cnr = 0;
 		/* more iterations for more accurate estimation */
-#define M88rs6060_SNR_ITERATIONS 10
+#define M88rs6060_SNR_ITERATIONS 5
 
 		switch (c->delivery_system) {
 		case SYS_DVBS:
@@ -2714,7 +2163,8 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 
 				itmp += utmp;
 			}
-			temp = (u16) (itmp / 80);
+			/* average of the samples, divided by 8 */
+			temp = (u16)(itmp / (8 * M88rs6060_SNR_ITERATIONS));
 
 			if (temp > 32)
 				temp = 32;
@@ -2745,20 +2195,16 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 
 			noise = noise_tot / M88rs6060_SNR_ITERATIONS;
 			signal = signal_tot / M88rs6060_SNR_ITERATIONS;
-			if (signal == 0)
+			if (signal == 0) {
 				cnr = 0;
-			else if (noise == 0)
-				cnr = 19;
-			else if (signal > noise) {
-				itmp = signal / noise;
-				if (itmp > 80)
-					itmp = 80;
-				cnr = mes_log10[itmp - 1];
-			} else if (signal < noise) {
-				itmp = noise / signal;
-				if (itmp > 80)
-					itmp = 80;
-				cnr = mes_log10[itmp - 1];
+			} else if (noise == 0) {
+				cnr = 19000;	/* 19 dB cap, in 0.001 dB */
+			} else {
+				/* 10*log10(signal/noise) in 0.001 dB, full resolution, signed */
+				s64 d = (s64)intlog10(signal) - (s64)intlog10(noise);
+
+				cnr = clamp_t(s32, div_s64(d * 10000, 1 << 24),
+					      -19000, 19031);
 			}
 			break;
 		default:
@@ -2767,13 +2213,21 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 			goto err;
 		}
 
+		/* half the samples per poll, smoothed over polls instead */
+		if (dev->cnr_avg_valid)
+			cnr = (dev->cnr_avg + cnr) / 2;
+		dev->cnr_avg = cnr;
+		dev->cnr_avg_valid = true;
+
 		c->cnr.len = 2;
 		c->cnr.stat[0].scale = FE_SCALE_DECIBEL;
 		c->cnr.stat[0].svalue = cnr;
 		c->cnr.stat[1].scale = FE_SCALE_RELATIVE;
-		c->cnr.stat[1].uvalue = (cnr/100) * 328;
+		c->cnr.stat[1].uvalue = cnr > 0 ? (cnr / 100) * 328 : 0;
 		if (c->cnr.stat[1].uvalue > 0xffff)
 			c->cnr.stat[1].uvalue = 0xffff;
+	} else {
+		dev->cnr_avg_valid = false;
 	}
 
 	/* BER */
@@ -2798,7 +2252,9 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 				post_bit_count = 0x800000;
 				dev->post_bit_error += post_bit_error;
 				dev->post_bit_count += post_bit_count;
-				dev->dvbv3_ber = post_bit_error;
+				dev->dvbv3_ber = m88rs6060_ber_1e8(post_bit_error, post_bit_count);
+				dev->pre_bit_error = post_bit_error;
+				dev->pre_bit_count = post_bit_count;
 
 				/* restart measurement */
 				ret = regmap_write(dev->regmap, 0xd5, 0x82);
@@ -2824,7 +2280,9 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 				post_bit_count = 32 * utmp;	/* TODO: FEC */
 				dev->post_bit_error += post_bit_error;
 				dev->post_bit_count += post_bit_count;
-				dev->dvbv3_ber = post_bit_error;
+				dev->dvbv3_ber = m88rs6060_ber_1e8(post_bit_error, post_bit_count);
+				dev->pre_bit_error = post_bit_error;
+				dev->pre_bit_count = post_bit_count;
 
 				/* restart measurement */
 				ret = regmap_write(dev->regmap, 0xd1, 0x01);
@@ -2850,24 +2308,49 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 			goto err;
 		}
 
+		/*
+		 * pre counters hold the latest BER sample only, so that error/count
+		 * is the BER and both stay inside the 32 bit ints Tvheadend uses.
+		 * They are deliberately not monotonic; post_bit_* are running totals.
+		 */
+		c->pre_bit_error.stat[0].scale = FE_SCALE_COUNTER;
+		c->pre_bit_error.stat[0].uvalue = dev->pre_bit_error;
+		c->pre_bit_count.stat[0].scale = FE_SCALE_COUNTER;
+		c->pre_bit_count.stat[0].uvalue = dev->pre_bit_count;
+
 		c->post_bit_error.stat[0].scale = FE_SCALE_COUNTER;
 		c->post_bit_error.stat[0].uvalue = dev->post_bit_error;
 
 		c->post_bit_count.stat[0].scale = FE_SCALE_COUNTER;
 		c->post_bit_count.stat[0].uvalue = dev->post_bit_count;
 	} else {
+		/*
+		 * Keep the pre counters at FE_SCALE_COUNTER while unlocked:
+		 * Tvheadend disables a stat for the whole mux session if it
+		 * ever reads it as FE_SCALE_NOT_AVAILABLE.
+		 */
+		dev->pre_bit_error = 0;
+		dev->pre_bit_count = 0;
+		dev->dvbv3_ber = 0;
+		c->pre_bit_error.stat[0].scale = FE_SCALE_COUNTER;
+		c->pre_bit_error.stat[0].uvalue = 0;
+		c->pre_bit_count.stat[0].scale = FE_SCALE_COUNTER;
+		c->pre_bit_count.stat[0].uvalue = 0;
 		c->post_bit_error.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
 		c->post_bit_count.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
 	}
 
+	c->pre_bit_error.len = 1;
+	c->pre_bit_count.len = 1;
 	c->post_bit_error.len = 1;
 	c->post_bit_count.len = 1;
-	
+
+stats_done:
 	mutex_unlock(&dev->base->i2c_mutex);
-	
+
 	return 0;
  err:
- 	mutex_unlock(&dev->base->i2c_mutex);
+	mutex_unlock(&dev->base->i2c_mutex);
 	dev_dbg(&i2c->dev, "failed=%d\n", ret);
 	return ret;
 }
@@ -2887,12 +2370,11 @@ static int m88rs6060_read_snr(struct dvb_frontend *fe, u16 * snr)
 
 static int m88rs6060_read_ber(struct dvb_frontend *fe, u32 * ber)
 {
-	struct dtv_frontend_properties *p = &fe->dtv_property_cache;
+	struct i2c_client *client = fe->demodulator_priv;
+	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
 
-	if ( p->post_bit_error.stat[0].scale == FE_SCALE_COUNTER &&
-		p->post_bit_count.stat[0].scale == FE_SCALE_COUNTER )
-		*ber = (u32)p->post_bit_count.stat[0].uvalue ? (u32)p->post_bit_error.stat[0].uvalue /
-					(u32)p->post_bit_count.stat[0].uvalue : 0;
+	/* units of 1e-8, from the latest sample taken in read_status() */
+	*ber = (dev->fe_status & FE_HAS_LOCK) ? dev->dvbv3_ber : 0;
 
 	return 0;
 }
@@ -2911,7 +2393,7 @@ static int m88rs6060_read_signal_strength(struct dvb_frontend *fe,
 	return 0;
 }
 
-static int m88rs6060_set_voltage(struct dvb_frontend*fe,
+static int __m88rs6060_set_voltage(struct dvb_frontend*fe,
 								enum fe_sec_voltage voltage)
 {
 		struct i2c_client *client = fe->demodulator_priv;
@@ -2921,7 +2403,7 @@ static int m88rs6060_set_voltage(struct dvb_frontend*fe,
 	u8 utmp;
 	bool voltage_sel, lnb_power;
 
-	
+
 	switch(voltage){
 		case SEC_VOLTAGE_18:
 			voltage_sel = 1;
@@ -2929,12 +2411,14 @@ static int m88rs6060_set_voltage(struct dvb_frontend*fe,
 			break;
 		case SEC_VOLTAGE_13:
 			voltage_sel = 0;
-			lnb_power = 1;		
+			lnb_power = 1;
 			break;
 		case SEC_VOLTAGE_OFF:
 			voltage_sel = 0;
-			lnb_power = 0;		
+			lnb_power = 0;
 			break;
+		default:
+			return -EINVAL;
 	}
 	utmp = lnb_power << 1 | voltage_sel << 0;
 	ret = m88rs6060_update_bits(dev, 0xa2, 0x03, utmp);
@@ -2945,10 +2429,10 @@ static int m88rs6060_set_voltage(struct dvb_frontend*fe,
 err:
 	dev_dbg(&i2c->dev, "failed=%d\n", ret);
 	return ret;
-	
+
 }
 
-static int m88rs6060_set_tone(struct dvb_frontend *fe,
+static int __m88rs6060_set_tone(struct dvb_frontend *fe,
 			      enum fe_sec_tone_mode fe_sec_tone_mode)
 {
 		struct i2c_client *client = fe->demodulator_priv;
@@ -2996,7 +2480,7 @@ static int m88rs6060_set_tone(struct dvb_frontend *fe,
 	return ret;
 }
 
-static int m88rs6060_diseqc_send_master_cmd(struct dvb_frontend *fe, struct dvb_diseqc_master_cmd
+static int __m88rs6060_diseqc_send_master_cmd(struct dvb_frontend *fe, struct dvb_diseqc_master_cmd
 					    *diseqc_cmd)
 {
 		struct i2c_client *client = fe->demodulator_priv;
@@ -3076,7 +2560,7 @@ static int m88rs6060_diseqc_send_master_cmd(struct dvb_frontend *fe, struct dvb_
 	return ret;
 }
 
-static int m88rs6060_diseqc_send_burst(struct dvb_frontend *fe,
+static int __m88rs6060_diseqc_send_burst(struct dvb_frontend *fe,
 				       enum fe_sec_mini_cmd fe_sec_mini_cmd)
 {
 	struct i2c_client *client = fe->demodulator_priv;
@@ -3156,6 +2640,54 @@ static int m88rs6060_diseqc_send_burst(struct dvb_frontend *fe,
 	return ret;
 }
 
+static int m88rs6060_set_voltage(struct dvb_frontend *fe, enum fe_sec_voltage voltage)
+{
+	struct i2c_client *client = fe->demodulator_priv;
+	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
+	int ret;
+
+	mutex_lock(&dev->base->i2c_mutex);
+	ret = __m88rs6060_set_voltage(fe, voltage);
+	mutex_unlock(&dev->base->i2c_mutex);
+	return ret;
+}
+
+static int m88rs6060_set_tone(struct dvb_frontend *fe, enum fe_sec_tone_mode mode)
+{
+	struct i2c_client *client = fe->demodulator_priv;
+	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
+	int ret;
+
+	mutex_lock(&dev->base->i2c_mutex);
+	ret = __m88rs6060_set_tone(fe, mode);
+	mutex_unlock(&dev->base->i2c_mutex);
+	return ret;
+}
+
+static int m88rs6060_diseqc_send_master_cmd(struct dvb_frontend *fe, struct dvb_diseqc_master_cmd *cmd)
+{
+	struct i2c_client *client = fe->demodulator_priv;
+	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
+	int ret;
+
+	mutex_lock(&dev->base->i2c_mutex);
+	ret = __m88rs6060_diseqc_send_master_cmd(fe, cmd);
+	mutex_unlock(&dev->base->i2c_mutex);
+	return ret;
+}
+
+static int m88rs6060_diseqc_send_burst(struct dvb_frontend *fe, enum fe_sec_mini_cmd mini)
+{
+	struct i2c_client *client = fe->demodulator_priv;
+	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
+	int ret;
+
+	mutex_lock(&dev->base->i2c_mutex);
+	ret = __m88rs6060_diseqc_send_burst(fe, mini);
+	mutex_unlock(&dev->base->i2c_mutex);
+	return ret;
+}
+
 static int m88rs6060_tune(struct dvb_frontend *fe, bool re_tune,
 		unsigned int mode_flags,
 		unsigned int *delay, enum fe_status *status)
@@ -3174,21 +2706,22 @@ static int m88rs6060_tune(struct dvb_frontend *fe, bool re_tune,
 	if (r)
 		return r;
 
-	if (*status & FE_HAS_LOCK)
-		return 0;
-
 	return 0;
 }
 static int m88rs6060_get_frontend(struct dvb_frontend *fe, struct dtv_frontend_properties *p)
 {
 	struct i2c_client *client = fe->demodulator_priv;
 	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
-	struct i2c_adapter *i2c = dev->base->i2c;
-	struct MT_FE_CHAN_INFO_DVBS2 p_info;
-	
-	
+	struct MT_FE_CHAN_INFO_DVBS2 p_info = {};
+
+	/* nothing to report before lock: keep the requested parameters */
+	if (!dev->warm || !(dev->fe_status & FE_HAS_LOCK))
+		return 0;
+
+	mutex_lock(&dev->base->i2c_mutex);
 	m88rs6060_get_channel_info(dev,&p_info);
-	
+	mutex_unlock(&dev->base->i2c_mutex);
+
 	switch(p_info.mod_mode)
         {
             case MtFeModMode_8psk:
@@ -3204,26 +2737,26 @@ static int m88rs6060_get_frontend(struct dvb_frontend *fe, struct dtv_frontend_p
         }
          switch(p_info.code_rate)
 		{
-			case MtFeCodeRate_1_4:		p->fec_inner = FEC_1_4; break;
-			case MtFeCodeRate_1_3:		p->fec_inner = FEC_1_3;	break;
-			case MtFeCodeRate_2_5:		p->fec_inner = FEC_2_5;	break;
-			case MtFeCodeRate_1_2:		p->fec_inner = FEC_1_2;	break;
-			case MtFeCodeRate_3_5:		p->fec_inner = FEC_3_5;	break;
-			case MtFeCodeRate_2_3:		p->fec_inner = FEC_2_3;	break;
-			case MtFeCodeRate_3_4:		p->fec_inner = FEC_3_4;	break;
-			case MtFeCodeRate_4_5:		p->fec_inner = FEC_4_5;	break;
-			case MtFeCodeRate_5_6:		p->fec_inner = FEC_5_6;	break;
-			case MtFeCodeRate_7_8:          p->fec_inner = FEC_7_8; break;
-			case MtFeCodeRate_8_9:		p->fec_inner = FEC_8_9;	break;
-			case MtFeCodeRate_9_10:	p->fec_inner = FEC_9_10;	break;
-			case MtFeCodeRate_5_9:		p->fec_inner = FEC_5_9;	break;
-			case MtFeCodeRate_7_9:		p->fec_inner = FEC_7_9;	break;
-			case MtFeCodeRate_4_15:	p->fec_inner = FEC_4_15;	break;
-			case MtFeCodeRate_7_15:	p->fec_inner = FEC_7_15;	break;
-			case MtFeCodeRate_8_15:	p->fec_inner = FEC_8_15;	break;
+			case MtFeCodeRate_1_4:		p->fec_inner = FEC_1_4; 	break;
+			case MtFeCodeRate_1_3:		p->fec_inner = FEC_1_3;		break;
+			case MtFeCodeRate_2_5:		p->fec_inner = FEC_2_5;		break;
+			case MtFeCodeRate_1_2:		p->fec_inner = FEC_1_2;		break;
+			case MtFeCodeRate_3_5:		p->fec_inner = FEC_3_5;		break;
+			case MtFeCodeRate_2_3:		p->fec_inner = FEC_2_3;		break;
+			case MtFeCodeRate_3_4:		p->fec_inner = FEC_3_4;		break;
+			case MtFeCodeRate_4_5:		p->fec_inner = FEC_4_5;		break;
+			case MtFeCodeRate_5_6:		p->fec_inner = FEC_5_6;		break;
+			case MtFeCodeRate_7_8:          p->fec_inner = FEC_7_8; 	break;
+			case MtFeCodeRate_8_9:		p->fec_inner = FEC_8_9;		break;
+			case MtFeCodeRate_9_10:		p->fec_inner = FEC_9_10;	break;
+			case MtFeCodeRate_5_9:		p->fec_inner = FEC_5_9;		break;
+			case MtFeCodeRate_7_9:		p->fec_inner = FEC_7_9;		break;
+			case MtFeCodeRate_4_15:		p->fec_inner = FEC_4_15;	break;
+			case MtFeCodeRate_7_15:		p->fec_inner = FEC_7_15;	break;
+			case MtFeCodeRate_8_15:		p->fec_inner = FEC_8_15;	break;
 			case MtFeCodeRate_11_15:	p->fec_inner = FEC_11_15;	break;
 			case MtFeCodeRate_13_18:	p->fec_inner = FEC_13_18;	break;
-			case MtFeCodeRate_9_20:	p->fec_inner = FEC_9_20;	break;
+			case MtFeCodeRate_9_20:		p->fec_inner = FEC_9_20;	break;
 			case MtFeCodeRate_11_20:	p->fec_inner = FEC_11_20;	break;
 			case MtFeCodeRate_23_36:	p->fec_inner = FEC_23_36;	break;
 			case MtFeCodeRate_25_36:	p->fec_inner = FEC_25_36;	break;
@@ -3241,21 +2774,22 @@ static int m88rs6060_get_frontend(struct dvb_frontend *fe, struct dtv_frontend_p
 		p->pilot = p_info.is_pilot_on ? PILOT_ON : PILOT_OFF;
 		switch(p_info.roll_off){
 		   case MtFeRollOff_0p35:
-		   		p->rolloff = ROLLOFF_35;break;
+				p->rolloff = ROLLOFF_35;break;
 		   case MtFeRollOff_0p25:
-		   		p->rolloff = ROLLOFF_25;break;		   		
+				p->rolloff = ROLLOFF_25;break;
 		   case MtFeRollOff_0p20:
-		   		p->rolloff = ROLLOFF_20;break;
+				p->rolloff = ROLLOFF_20;break;
 		   case MtFeRollOff_0p15:
-		   		p->rolloff = ROLLOFF_15;break;
+				p->rolloff = ROLLOFF_15;break;
 		   case MtFeRollOff_0p10:
-		   		p->rolloff = ROLLOFF_10;break;
+				p->rolloff = ROLLOFF_10;break;
 		   case MtFeRollOff_0p05:
-		   		p->rolloff = ROLLOFF_5;break;
-		   	default:
-		   		p->rolloff = ROLLOFF_AUTO;break;		   				   				   				
+				p->rolloff = ROLLOFF_5;break;
+			default:
+				p->rolloff = ROLLOFF_AUTO;break;
 		}
-		p->inversion = (p_info.is_spectrum_inv -1) ?INVERSION_ON : INVERSION_OFF;
+		p->inversion = (p_info.is_spectrum_inv == MtFeSpectrum_Inversion) ?
+				INVERSION_ON : INVERSION_OFF;
 
  return 0;
 }
@@ -3356,7 +2890,7 @@ static int m88rs6060_ready(struct m88rs6060_dev *dev)
 	const struct firmware *firmware;
 	const char *name = M88RS6060_FIRMWARE;
 	unsigned val;
-		
+
 	dev_dbg(&dev->base->i2c->dev, "%s", __func__);
 
 	/*
@@ -3376,6 +2910,14 @@ static int m88rs6060_ready(struct m88rs6060_dev *dev)
 
 	//reset the hardware and wake up the demod and tuner;
 	m88rs6060_hard_rest(dev);
+	rs6060_init(dev);
+
+	ret = regmap_write(dev->regmap, 0x07, 0xe0);	//global reset ,diseqc and fec reset
+	if (ret)
+		goto err;
+	ret = regmap_write(dev->regmap, 0x07, 0x00);
+	if (ret)
+		goto err;
 
 	/* cold state - try to download firmware */
 	dev_info(&i2c->dev, "found a '%s' in cold state\n",
@@ -3388,13 +2930,19 @@ static int m88rs6060_ready(struct m88rs6060_dev *dev)
 		goto err;
 	}
 
+	if (firmware->size < 3) {
+		dev_err(&i2c->dev, "firmware file '%s' is empty/truncated\n", name);
+		ret = -EINVAL;
+		goto err_release_firmware;
+	}
+
 	dev_info(&i2c->dev, "downloading firmware from file '%s'\n", name);
 
 	ret = regmap_write(dev->regmap, 0xb2, 0x01);
 	if (ret)
 		goto err_release_firmware;
 
-	dev_dbg(&i2c->dev, " firmware size  = %lu data %02x %02x %02x\n",
+	dev_dbg(&i2c->dev, " firmware size  = %zu data %02x %02x %02x\n",
 		 firmware->size, firmware->data[0], firmware->data[1],
 		 firmware->data[2]);
 
@@ -3442,26 +2990,16 @@ static int m88rs6060_ready(struct m88rs6060_dev *dev)
  err:
 	dev_dbg(&i2c->dev, "failed=%d\n", ret);
 	return ret;
-	
+
 }
 static struct m88rs6060_base*match_base(struct i2c_adapter*i2c,u8 adr)
 {
 	struct m88rs6060_base*p;
-	
+
 	list_for_each_entry(p,&m88rs6060list,m88rs6060list)
 		if(p->i2c == i2c)  // for two adapter in same i2c.
 			return p;
 	return NULL;
-}
-static struct si5351_base*match_si5351_base(struct i2c_adapter*i2c,int clk_port)
-{
-	struct si5351_base*p;
-	
-	list_for_each_entry(p,&si5351list,si5351list)
-		if((p->i2c_si5351!= i2c)&&(p->clk_port!=clk_port))// for 6910v12 just a si5351 control two CI
-			return p;
-	return NULL;
-
 }
 static int m88rs6060_probe(struct i2c_client *client)
 {
@@ -3474,6 +3012,9 @@ static int m88rs6060_probe(struct i2c_client *client)
 		.reg_bits = 8,
 		.val_bits = 8,
 	};
+
+	if (!cfg || !cfg->fe)
+		return -EINVAL;
 
 	dev_dbg(&client->dev, "\n");
 
@@ -3501,30 +3042,37 @@ static int m88rs6060_probe(struct i2c_client *client)
 	dev->config.envelope_mode = cfg->envelope_mode;
 	dev->config.disable_22k   = cfg->disable_22k;
 	dev->TsClockChecked = false;
-	dev->config.SetCIClock= cfg->SetCIClock;
-	dev->config.SetTimes= cfg->SetTimes;
-	dev->config.HAS_CI = cfg->HAS_CI;
 	dev->config.num = cfg->num;
-	dev->newTP = 0;
-	
+
+	/* m88rs6060_fireware_download() copies i2c_wr_max - 1 bytes into buf[70] */
+	if (dev->config.i2c_wr_max < 2 || dev->config.i2c_wr_max > 70) {
+		ret = -EINVAL;
+		goto err_kfree;
+	}
+
 
 	//for i2c
+	mutex_lock(&m88rs6060_list_mutex);
 	base = match_base(client->adapter,client->addr);
 	if(base){
 		base->count++;
 		dev->base = base;
 	}else{
 		base = kzalloc(sizeof(struct m88rs6060_base),GFP_KERNEL);
-		if(!base)
+		if(!base) {
+			mutex_unlock(&m88rs6060_list_mutex);
+			ret = -ENOMEM;
 			goto err_kfree;
+		}
 		base->i2c = client->adapter;
 		base->count = 1;
-		base->adr = client->addr;		
+		base->adr = client->addr;
 		mutex_init(&base->i2c_mutex);
 		list_add(&base->m88rs6060list,&m88rs6060list);
 		dev->base= base;
 	}
-	
+	mutex_unlock(&m88rs6060_list_mutex);
+
 	dev->regmap = regmap_init_i2c(client, &regmap_config);
 	if (IS_ERR(dev->regmap)) {
 		ret = PTR_ERR(dev->regmap);
@@ -3533,7 +3081,7 @@ static int m88rs6060_probe(struct i2c_client *client)
 	/*check demod i2c */
 	ret = regmap_read(dev->regmap, 0x00, &tmp);
 	if (ret)
-		goto err_regmap_exit;	
+		goto err_regmap_exit;
 	if (tmp != 0xe2)
 	{
 		ret = -ENODEV;
@@ -3543,48 +3091,7 @@ static int m88rs6060_probe(struct i2c_client *client)
 	dev->mclk = 96000;
 
 	memcpy(&dev->fe.ops, &m88rs6060_ops, sizeof(struct dvb_frontend_ops));
-	*cfg->fe = &dev->fe;
 	dev->fe_status = 0;
-
-	if(dev->config.HAS_CI){  //for 6910SECI
-		//for ci clk si5351
-		struct si5351_priv *priv;
-		struct si5351_base *base1;
-
-		priv = kzalloc(sizeof(*priv), GFP_KERNEL);
-		if (!priv) {
-			ret = -ENOMEM;
-		}
-		base1 = match_si5351_base(client->adapter,cfg->clk_port);
-		if(base1){
-			base1->count++;
-			priv->base1 = base1;
-			
-		}else{
-		
-		base1 = kzalloc(sizeof(struct si5351_base),GFP_KERNEL);
-		if(!base1)
-			goto err_regmap_exit;
-		base1->i2c_si5351= client->adapter;
-		base1->count = 1;
-		base1->clk_port = cfg->clk_port;
-		mutex_init(&base1->i2c_mutex_ci);
-		list_add(&base1->si5351list,&si5351list);
-		priv->base1 = base1;
-	}
-		priv->clk_port = cfg->clk_port;
-		priv->plla_freq = 0;
-		priv->pllb_freq = 0;
-		dev->priv = priv;
-		
-		if(cfg->clk_port==0){
-			si5351_init(priv);
-			si5351_clock_enable(priv,SI5351_CLK0,1);
-			si5351_clock_enable(priv,SI5351_CLK1,1);
-			si5351_set_freq(priv,41666666,0,SI5351_CLK0);	
-			si5351_set_freq(priv,41666666,0,SI5351_CLK1);
-		}
-	 }
 
 	dev->fe.demodulator_priv = client;
 	i2c_set_clientdata(client, dev);
@@ -3593,22 +3100,29 @@ static int m88rs6060_probe(struct i2c_client *client)
 	dev->warm = false;
 
 	dev_dbg(&client->dev, "found the chip of %s.", m88rs6060_ops.info.name);
-	//ready chip
-	m88rs6060_ready(dev);
-	 
+	//ready chip: a missing/failed firmware download must fail the probe
+	ret = m88rs6060_ready(dev);
+	if (ret)
+		goto err_regmap_exit;
+
+	/* publish the frontend only now that the chip is usable */
+	*cfg->fe = &dev->fe;
+
 	return 0;
 
  err_regmap_exit:
 	regmap_exit(dev->regmap);
  err_base_kfree:
+	mutex_lock(&m88rs6060_list_mutex);
 	base->count--;
 	if (base->count==0) {
 		list_del(&base->m88rs6060list);
 		kfree(base);
 	}
+	mutex_unlock(&m88rs6060_list_mutex);
  err_kfree:
 	kfree(dev);
-	
+
 	dev_warn(&client->dev, "probe failed = %d\n", ret);
 	return ret;
 }
@@ -3616,28 +3130,24 @@ static int m88rs6060_probe(struct i2c_client *client)
 static int m88rs6060_remove(struct i2c_client *client)
 {
 	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
-	
+
 	dev_dbg(&client->dev, "\n");
 
+	mutex_lock(&m88rs6060_list_mutex);
 	dev->base->count --;
 	if(dev->base->count==0)
-	{	
+	{
 		list_del(&dev->base->m88rs6060list);
-		kfree(dev->base);	 
+		kfree(dev->base);
 	}
-	if(dev->priv){
-		dev->priv->base1->count --;
-		if(dev->priv->base1->count==0){
-			list_del(&dev->priv->base1->si5351list);
-			kfree(dev->priv);	 
-		}
-	}
+	mutex_unlock(&m88rs6060_list_mutex);
 	regmap_exit(dev->regmap);
 	dev->fe.ops.release = NULL;
 	dev->fe.demodulator_priv = NULL;
 
 	kfree(dev);
-        return 0;
+
+	return 0;
 }
 
 static const struct i2c_device_id m88rs6060_id_table[] = {

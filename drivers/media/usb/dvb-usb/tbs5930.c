@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * TurboSight TBS 5930  driver
  *
@@ -9,9 +10,10 @@
  *
  */
 
-#include <linux/version.h>
 #include "tbs5930.h"
 #include "m88rs6060.h"
+
+#define TBS5930_FIRMWARE "dvb-usb-id5930.fw"
 
 #define TBS5930_READ_MSG 0
 #define TBS5930_WRITE_MSG 1
@@ -20,7 +22,7 @@
 #define TBS5930_VOLTAGE_CTRL (0x1800)
 
 struct tbs5930_state {
-	u8 initialized;
+	struct i2c_client *i2c_client_demod;
 };
 
 
@@ -28,7 +30,7 @@ struct tbs5930_state {
 /* debug */
 static int dvb_usb_tbs5930_debug;
 module_param_named(debug, dvb_usb_tbs5930_debug, int, 0644);
-MODULE_PARM_DESC(debug, "set debugging level (1=info 2=xfer (or-able))." 
+MODULE_PARM_DESC(debug, "set debugging level (1=info 2=xfer (or-able))."
 							DVB_USB_DEBUG_STATUS);
 
 DVB_DEFINE_MOD_OPT_ADAPTER_NR(adapter_nr);
@@ -42,7 +44,7 @@ static int tbs5930_op_rw(struct usb_device *dev, u8 request, u16 value,
 	unsigned int pipe = (flags == TBS5930_READ_MSG) ?
 			usb_rcvctrlpipe(dev, 0) : usb_sndctrlpipe(dev, 0);
 	u8 request_type = (flags == TBS5930_READ_MSG) ? USB_DIR_IN : USB_DIR_OUT;
-	u8buf = kmalloc(len, GFP_KERNEL);
+	u8buf = kzalloc(len, GFP_KERNEL);
 	if (!u8buf)
 		return -ENOMEM;
 
@@ -51,18 +53,20 @@ static int tbs5930_op_rw(struct usb_device *dev, u8 request, u16 value,
 	ret = usb_control_msg(dev, pipe, request, request_type | USB_TYPE_VENDOR,
 				value, index , u8buf, len, 2000);
 
-	if (flags == TBS5930_READ_MSG)
+	/* never hand back bytes the device did not deliver */
+	if (flags == TBS5930_READ_MSG && ret == len)
 		memcpy(data, u8buf, len);
 	kfree(u8buf);
 	return ret;
 }
 
 /* I2C */
-static int tbs5930_i2c_transfer(struct i2c_adapter *adap, 
+static int tbs5930_i2c_transfer(struct i2c_adapter *adap,
 					struct i2c_msg msg[], int num)
 {
 	struct dvb_usb_device *d = i2c_get_adapdata(adap);
 	int i = 0;
+	int ret = num;
 	u8 buf6[35];
 	u8 inbuf[35];
 
@@ -70,35 +74,60 @@ static int tbs5930_i2c_transfer(struct i2c_adapter *adap,
 		return -ENODEV;
 	if (mutex_lock_interruptible(&d->i2c_mutex) < 0)
 		return -EAGAIN;
-   		
+
 	switch (num) {
 	case 2:
+		/* register write followed by a read */
+		/* the bridge can only send a single register byte */
+		if (msg[0].len != 1 || (msg[0].flags & I2C_M_RD) ||
+		    msg[0].addr != msg[1].addr ||
+		    !(msg[1].flags & I2C_M_RD) ||
+		    msg[1].len < 1 || msg[1].len > sizeof(inbuf)) {
+			ret = -EINVAL;
+			break;
+		}
 		buf6[0]=msg[1].len;//lenth
 		buf6[1]=msg[0].addr<<1;//demod addr
 		//register
 		buf6[2] = msg[0].buf[0];
 
-		tbs5930_op_rw(d->udev, 0x90, 0, 0,
-					buf6, 3, TBS5930_WRITE_MSG);
+		if (tbs5930_op_rw(d->udev, 0x90, 0, 0,
+				buf6, 3, TBS5930_WRITE_MSG) != 3) {
+			ret = -EREMOTEIO;
+			break;
+		}
 		//msleep(5);
-		tbs5930_op_rw(d->udev, 0x91, 0, 0,
-					inbuf, buf6[0], TBS5930_READ_MSG);
+		if (tbs5930_op_rw(d->udev, 0x91, 0, 0,
+				inbuf, buf6[0], TBS5930_READ_MSG) != buf6[0]) {
+			ret = -EREMOTEIO;
+			break;
+		}
 		memcpy(msg[1].buf, inbuf, msg[1].len);
 
 		break;
 	case 1:
+		if ((msg[0].flags & I2C_M_RD) ||
+		    msg[0].len + 2 > sizeof(buf6)) {
+			ret = -EINVAL;
+			break;
+		}
 		buf6[0] = msg[0].len+1;//lenth
 		buf6[1] = msg[0].addr<<1;//addr
 		for(i=0;i<msg[0].len;i++) {
 			buf6[2+i] = msg[0].buf[i];//register
 		}
-		tbs5930_op_rw(d->udev, 0x80, 0, 0,
-			buf6, msg[0].len+2, TBS5930_WRITE_MSG);
+		if (tbs5930_op_rw(d->udev, 0x80, 0, 0,
+				buf6, msg[0].len+2, TBS5930_WRITE_MSG) !=
+				msg[0].len + 2)
+			ret = -EREMOTEIO;
+		break;
+	default:
+		ret = -EOPNOTSUPP;
 		break;
 	}
-		
+
 	mutex_unlock(&d->i2c_mutex);
-	return num;
+	return ret;
 }
 
 static u32 tbs5930_i2c_func(struct i2c_adapter *adapter)
@@ -113,40 +142,32 @@ static struct i2c_algorithm tbs5930_i2c_algo = {
 
 static int tbs5930_read_mac_address(struct dvb_usb_device *d, u8 mac[6])
 {
-	int i,ret;
-	u8 ibuf[3] = {0, 0,0};
-	u8 eeprom[256], eepromline[16];
+	int i;
+	u8 ibuf[3];
 
-	for (i = 0; i < 256; i++) {
-		ibuf[0]=1;//lenth
-		ibuf[1]=0xa0;//eeprom addr
-		ibuf[2]=i;//register
-		ret = tbs5930_op_rw(d->udev, 0x90, 0, 0,
-					ibuf, 3, TBS5930_WRITE_MSG);
-		ret = tbs5930_op_rw(d->udev, 0x91, 0, 0,
-					ibuf, 1, TBS5930_READ_MSG);
-			if (ret < 0) {
-				err("read eeprom failed.");
-				return -1;
-			} else {
-				eepromline[i%16] = ibuf[0];
-				eeprom[i] = ibuf[0];
-			}
-			
-			if ((i % 16) == 15) {
-				deb_xfer("%02x: ", i - 15);
-				debug_dump(eepromline, 16, deb_xfer);
-			}
+	/* the MAC lives at EEPROM offset 16..21: no need to dump all 256 bytes */
+	for (i = 0; i < 6; i++) {
+		ibuf[0] = 1;	/* length */
+		ibuf[1] = 0xa0;	/* eeprom addr */
+		ibuf[2] = 16 + i;	/* register */
+		if (tbs5930_op_rw(d->udev, 0x90, 0, 0, ibuf, 3,
+				  TBS5930_WRITE_MSG) != 3 ||
+		    tbs5930_op_rw(d->udev, 0x91, 0, 0, ibuf, 1,
+				  TBS5930_READ_MSG) != 1) {
+			err("read eeprom failed.");
+			return -EIO;
+		}
+		mac[i] = ibuf[0];
 	}
-	memcpy(mac, eeprom + 16, 6);
 	return 0;
-};
+}
 
 static struct dvb_usb_device_properties tbs5930_properties;
 
 static int tbs5930_frontend_attach(struct dvb_usb_adapter *adap)
 {
 	struct dvb_usb_device *d = adap->dev;
+	struct tbs5930_state *st = d->priv;
 	struct i2c_client *client;
 	struct i2c_board_info info;
 	struct m88rs6060_cfg m88rs6060_config;
@@ -162,37 +183,47 @@ static int tbs5930_frontend_attach(struct dvb_usb_adapter *adap)
 	m88rs6060_config.demod_adr = 0x69;
 	m88rs6060_config.tuner_adr = 0x2c;
 	m88rs6060_config.repeater_value = 0x11;
-	m88rs6060_config.read_properties = NULL;
-	m88rs6060_config.write_properties  = NULL;
 
 	memset(&info, 0, sizeof(struct i2c_board_info));
-	strlcpy(info.type, "m88rs6060", I2C_NAME_SIZE);
+	strscpy(info.type, "m88rs6060", I2C_NAME_SIZE);
 	info.addr = 0x69;
 	info.platform_data = &m88rs6060_config;
 	request_module(info.type);
 	client = i2c_new_client_device(&d->i2c_adap,&info);
-	if(!i2c_client_has_driver(client))
-				return -ENODEV;
-	if (!try_module_get(client->dev.driver->owner)) {
-			i2c_unregister_device(client);
-			return -ENODEV;
+	if (!i2c_client_has_driver(client)) {
+		i2c_unregister_device(client);	/* no-op for an ERR_PTR */
+		return -ENODEV;
 	}
+	if (!try_module_get(client->dev.driver->owner)) {
+		i2c_unregister_device(client);
+		return -ENODEV;
+	}
+	st->i2c_client_demod = client;
 
-
-	
 	buf[0] = 0;
 	buf[1] = 0;
-	tbs5930_op_rw(d->udev, 0xb7, 0, 0,
-			buf, 2, TBS5930_WRITE_MSG);
+	if (tbs5930_op_rw(d->udev, 0xb7, 0, 0,
+			buf, 2, TBS5930_WRITE_MSG) != 2)
+		goto err_bridge;
 	buf[0] = 8;
 	buf[1] = 1;
-	tbs5930_op_rw(d->udev, 0x8a, 0, 0,
-			buf, 2, TBS5930_WRITE_MSG);
+	if (tbs5930_op_rw(d->udev, 0x8a, 0, 0,
+			buf, 2, TBS5930_WRITE_MSG) != 2)
+		goto err_bridge;
 	msleep(10);
-	
-	strlcpy(adap->fe_adap->fe->ops.info.name,d->props.devices[0].name,52);
+
+	strscpy(adap->fe_adap->fe->ops.info.name, d->props.devices[0].name,
+		sizeof(adap->fe_adap->fe->ops.info.name));
 
 	return 0;
+
+err_bridge:
+	err("bridge power-up failed");
+	module_put(client->dev.driver->owner);
+	i2c_unregister_device(client);
+	st->i2c_client_demod = NULL;
+	adap->fe_adap[0].fe = NULL;
+	return -EIO;
 }
 
 static struct usb_device_id tbs5930_table[] = {
@@ -203,67 +234,59 @@ static struct usb_device_id tbs5930_table[] = {
 MODULE_DEVICE_TABLE(usb, tbs5930_table);
 
 static int tbs5930_load_firmware(struct usb_device *dev,
-			const struct firmware *frmwr)
+			const struct firmware *fw)
 {
-	u8 *b, *p;
-	int ret = 0, i;
+	int ret = 0;
+	size_t i;
 	u8 reset;
-	const struct firmware *fw;
-	switch (dev->descriptor.idProduct) {
-	case 0x5930:
-		ret = request_firmware(&fw, tbs5930_properties.firmware, &dev->dev);
-		if (ret != 0) {
-			err("did not find the firmware file. (%s) "
-			"Please see linux/Documentation/dvb/ for more details "
-			"on firmware-problems.", tbs5930_properties.firmware);
-			return ret;
-		}
-		break;
-	default:
-		fw = frmwr;
-		break;
+
+	/* the 8051 load address is 16 bit */
+	if (fw->size > 0x10000) {
+		err("firmware image too large (%zu bytes)", fw->size);
+		return -EINVAL;
 	}
+
 	info("start downloading TBS5930 firmware");
-	p = kmalloc(fw->size, GFP_KERNEL);
 	reset = 1;
 	/*stop the CPU*/
 	tbs5930_op_rw(dev, 0xa0, 0x7f92, 0, &reset, 1, TBS5930_WRITE_MSG);
 	tbs5930_op_rw(dev, 0xa0, 0xe600, 0, &reset, 1, TBS5930_WRITE_MSG);
 
-	if (p != NULL) {
-		memcpy(p, fw->data, fw->size);
-		for (i = 0; i < fw->size; i += 0x40) {
-			b = (u8 *) p + i;
-			if (tbs5930_op_rw(dev, 0xa0, i, 0, b , 0x40,
-					TBS5930_WRITE_MSG) != 0x40) {
-				err("error while transferring firmware");
-				ret = -EINVAL;
-				break;
-			}
-		}
-		/* restart the CPU */
-		reset = 0;
-		if (ret || tbs5930_op_rw(dev, 0xa0, 0x7f92, 0, &reset, 1,
-					TBS5930_WRITE_MSG) != 1) {
-			err("could not restart the USB controller CPU.");
-			ret = -EINVAL;
-		}
-		if (ret || tbs5930_op_rw(dev, 0xa0, 0xe600, 0, &reset, 1,
-					TBS5930_WRITE_MSG) != 1) {
-			err("could not restart the USB controller CPU.");
-			ret = -EINVAL;
-		}
+	for (i = 0; i < fw->size; i += 0x40) {
+		/* last chunk may be shorter: never read past the image */
+		u16 chunk = min_t(size_t, 0x40, fw->size - i);
 
-		msleep(100);
-		kfree(p);
+		/* tbs5930_op_rw() only reads from the buffer for writes */
+		if (tbs5930_op_rw(dev, 0xa0, i, 0, (u8 *)fw->data + i, chunk,
+				TBS5930_WRITE_MSG) != chunk) {
+			err("error while transferring firmware, CPU left stopped");
+			ret = -EINVAL;
+			goto out;
+		}
 	}
+
+	/* restart the CPU */
+	reset = 0;
+	if (tbs5930_op_rw(dev, 0xa0, 0x7f92, 0, &reset, 1,
+				TBS5930_WRITE_MSG) != 1) {
+		err("could not restart the USB controller CPU.");
+		ret = -EINVAL;
+	}
+	if (tbs5930_op_rw(dev, 0xa0, 0xe600, 0, &reset, 1,
+				TBS5930_WRITE_MSG) != 1) {
+		err("could not restart the USB controller CPU.");
+		ret = -EINVAL;
+	}
+
+	msleep(100);
+out:
 	return ret;
 }
 
 static struct dvb_usb_device_properties tbs5930_properties = {
 	.caps = DVB_USB_IS_AN_I2C_ADAPTER,
 	.usb_ctrl = DEVICE_SPECIFIC,
-	.firmware = "dvb-usb-id5930.fw",
+	.firmware = TBS5930_FIRMWARE,
 	.size_of_priv = sizeof(struct tbs5930_state),
 	.no_reconnect = 1,
 
@@ -293,7 +316,7 @@ static struct dvb_usb_device_properties tbs5930_properties = {
 		}
 
 		},
-		
+
 	}},
 
 	.num_device_descs = 1,
@@ -308,18 +331,36 @@ static struct dvb_usb_device_properties tbs5930_properties = {
 static int tbs5930_probe(struct usb_interface *intf,
 		const struct usb_device_id *id)
 {
-	if (0 == dvb_usb_device_init(intf, &tbs5930_properties,
-			THIS_MODULE, NULL, adapter_nr)) {
-		return 0;
-	}
-	return -ENODEV;
+	return dvb_usb_device_init(intf, &tbs5930_properties,
+			THIS_MODULE, NULL, adapter_nr);
 }
 
+static void tbs5930_disconnect(struct usb_interface *intf)
+{
+	struct dvb_usb_device *d = usb_get_intfdata(intf);
+	struct module *demod_owner = NULL;
+
+	/*
+	 * frontend_attach() pinned the demod module. The i2c client itself is
+	 * removed by the i2c core when dvb_usb_device_exit() deletes the
+	 * adapter, so the reference may only be dropped after that.
+	 */
+	if (d && d->priv) {
+		struct tbs5930_state *st = d->priv;
+
+		if (st->i2c_client_demod && st->i2c_client_demod->dev.driver)
+			demod_owner = st->i2c_client_demod->dev.driver->owner;
+	}
+
+	dvb_usb_device_exit(intf);
+
+	module_put(demod_owner);
+}
 
 static struct usb_driver tbs5930_driver = {
 	.name = "tbs5930",
 	.probe = tbs5930_probe,
-	.disconnect = dvb_usb_device_exit,
+	.disconnect = tbs5930_disconnect,
 	.id_table = tbs5930_table,
 };
 
@@ -344,3 +385,4 @@ MODULE_AUTHOR("Davin zhang<Davin@tbsdtv.com>");
 MODULE_DESCRIPTION("TurboSight TBS 5930 driver");
 MODULE_VERSION("1.0");
 MODULE_LICENSE("GPL");
+MODULE_FIRMWARE(TBS5930_FIRMWARE);
