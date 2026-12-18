@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef _M88RS6060_PRIV_H_
 #define _M88RS6060_PRIV_H_
 #include <media/dvb_frontend.h>
