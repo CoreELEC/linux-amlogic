@@ -20,7 +20,7 @@
 #define TBS5930_VOLTAGE_CTRL (0x1800)
 
 struct tbs5930_state {
-	u8 initialized;
+	struct i2c_client *i2c_client_demod;
 };
 
 
@@ -165,6 +165,7 @@ static struct dvb_usb_device_properties tbs5930_properties;
 static int tbs5930_frontend_attach(struct dvb_usb_adapter *adap)
 {
 	struct dvb_usb_device *d = adap->dev;
+	struct tbs5930_state *st = d->priv;
 	struct i2c_client *client;
 	struct i2c_board_info info;
 	struct m88rs6060_cfg m88rs6060_config;
@@ -180,8 +181,6 @@ static int tbs5930_frontend_attach(struct dvb_usb_adapter *adap)
 	m88rs6060_config.demod_adr = 0x69;
 	m88rs6060_config.tuner_adr = 0x2c;
 	m88rs6060_config.repeater_value = 0x11;
-	m88rs6060_config.read_properties = NULL;
-	m88rs6060_config.write_properties  = NULL;
 
 	memset(&info, 0, sizeof(struct i2c_board_info));
 	strscpy(info.type, "m88rs6060", I2C_NAME_SIZE);
@@ -189,26 +188,40 @@ static int tbs5930_frontend_attach(struct dvb_usb_adapter *adap)
 	info.platform_data = &m88rs6060_config;
 	request_module(info.type);
 	client = i2c_new_client_device(&d->i2c_adap,&info);
-	if(!i2c_client_has_driver(client))
-				return -ENODEV;
-	if (!try_module_get(client->dev.driver->owner)) {
-			i2c_unregister_device(client);
-			return -ENODEV;
+	if (!i2c_client_has_driver(client)) {
+		i2c_unregister_device(client);	/* no-op for an ERR_PTR */
+		return -ENODEV;
 	}
+	if (!try_module_get(client->dev.driver->owner)) {
+		i2c_unregister_device(client);
+		return -ENODEV;
+	}
+	st->i2c_client_demod = client;
 
 	buf[0] = 0;
 	buf[1] = 0;
-	tbs5930_op_rw(d->udev, 0xb7, 0, 0,
-			buf, 2, TBS5930_WRITE_MSG);
+	if (tbs5930_op_rw(d->udev, 0xb7, 0, 0,
+			buf, 2, TBS5930_WRITE_MSG) != 2)
+		goto err_bridge;
 	buf[0] = 8;
 	buf[1] = 1;
-	tbs5930_op_rw(d->udev, 0x8a, 0, 0,
-			buf, 2, TBS5930_WRITE_MSG);
+	if (tbs5930_op_rw(d->udev, 0x8a, 0, 0,
+			buf, 2, TBS5930_WRITE_MSG) != 2)
+		goto err_bridge;
 	msleep(10);
-	
-	strscpy(adap->fe_adap->fe->ops.info.name,d->props.devices[0].name,52);
+
+	strscpy(adap->fe_adap->fe->ops.info.name, d->props.devices[0].name,
+		sizeof(adap->fe_adap->fe->ops.info.name));
 
 	return 0;
+
+err_bridge:
+	err("bridge power-up failed");
+	module_put(client->dev.driver->owner);
+	i2c_unregister_device(client);
+	st->i2c_client_demod = NULL;
+	adap->fe_adap[0].fe = NULL;
+	return -EIO;
 }
 
 static struct usb_device_id tbs5930_table[] = {
@@ -324,18 +337,36 @@ static struct dvb_usb_device_properties tbs5930_properties = {
 static int tbs5930_probe(struct usb_interface *intf,
 		const struct usb_device_id *id)
 {
-	if (0 == dvb_usb_device_init(intf, &tbs5930_properties,
-			THIS_MODULE, NULL, adapter_nr)) {
-		return 0;
-	}
-	return -ENODEV;
+	return dvb_usb_device_init(intf, &tbs5930_properties,
+			THIS_MODULE, NULL, adapter_nr);
 }
 
+static void tbs5930_disconnect(struct usb_interface *intf)
+{
+	struct dvb_usb_device *d = usb_get_intfdata(intf);
+	struct module *demod_owner = NULL;
+
+	/*
+	 * frontend_attach() pinned the demod module. The i2c client itself is
+	 * removed by the i2c core when dvb_usb_device_exit() deletes the
+	 * adapter, so the reference may only be dropped after that.
+	 */
+	if (d && d->priv) {
+		struct tbs5930_state *st = d->priv;
+
+		if (st->i2c_client_demod && st->i2c_client_demod->dev.driver)
+			demod_owner = st->i2c_client_demod->dev.driver->owner;
+	}
+
+	dvb_usb_device_exit(intf);
+
+	module_put(demod_owner);
+}
 
 static struct usb_driver tbs5930_driver = {
 	.name = "tbs5930",
 	.probe = tbs5930_probe,
-	.disconnect = dvb_usb_device_exit,
+	.disconnect = tbs5930_disconnect,
 	.id_table = tbs5930_table,
 };
 
