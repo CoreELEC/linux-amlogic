@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * TurboSight TBS 5930  driver
  *
@@ -9,7 +10,6 @@
  *
  */
 
-#include <linux/version.h>
 #include "tbs5930.h"
 #include "m88rs6060.h"
 
@@ -28,7 +28,7 @@ struct tbs5930_state {
 /* debug */
 static int dvb_usb_tbs5930_debug;
 module_param_named(debug, dvb_usb_tbs5930_debug, int, 0644);
-MODULE_PARM_DESC(debug, "set debugging level (1=info 2=xfer (or-able))." 
+MODULE_PARM_DESC(debug, "set debugging level (1=info 2=xfer (or-able))."
 							DVB_USB_DEBUG_STATUS);
 
 DVB_DEFINE_MOD_OPT_ADAPTER_NR(adapter_nr);
@@ -58,7 +58,7 @@ static int tbs5930_op_rw(struct usb_device *dev, u8 request, u16 value,
 }
 
 /* I2C */
-static int tbs5930_i2c_transfer(struct i2c_adapter *adap, 
+static int tbs5930_i2c_transfer(struct i2c_adapter *adap,
 					struct i2c_msg msg[], int num)
 {
 	struct dvb_usb_device *d = i2c_get_adapdata(adap);
@@ -70,7 +70,7 @@ static int tbs5930_i2c_transfer(struct i2c_adapter *adap,
 		return -ENODEV;
 	if (mutex_lock_interruptible(&d->i2c_mutex) < 0)
 		return -EAGAIN;
-   		
+
 	switch (num) {
 	case 2:
 		buf6[0]=msg[1].len;//lenth
@@ -96,7 +96,7 @@ static int tbs5930_i2c_transfer(struct i2c_adapter *adap,
 			buf6, msg[0].len+2, TBS5930_WRITE_MSG);
 		break;
 	}
-		
+
 	mutex_unlock(&d->i2c_mutex);
 	return num;
 }
@@ -178,8 +178,6 @@ static int tbs5930_frontend_attach(struct dvb_usb_adapter *adap)
 			return -ENODEV;
 	}
 
-
-	
 	buf[0] = 0;
 	buf[1] = 0;
 	tbs5930_op_rw(d->udev, 0xb7, 0, 0,
@@ -293,7 +291,7 @@ static struct dvb_usb_device_properties tbs5930_properties = {
 		}
 
 		},
-		
+
 	}},
 
 	.num_device_descs = 1,
