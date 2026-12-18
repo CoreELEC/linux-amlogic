@@ -405,11 +405,8 @@ static struct dvb_usb_device_properties tbs5530_properties = {
 static int tbs5530_probe(struct usb_interface *intf,
 		const struct usb_device_id *id)
 {
-	if (0 == dvb_usb_device_init(intf, &tbs5530_properties,
-			THIS_MODULE, NULL, adapter_nr)) {
-		return 0;
-	}
-	return -ENODEV;
+	return dvb_usb_device_init(intf, &tbs5530_properties,
+			THIS_MODULE, NULL, adapter_nr);
 }
 
 static void tbs5530_disconnect(struct usb_interface *intf)
