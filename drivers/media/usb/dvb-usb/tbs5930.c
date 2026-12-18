@@ -13,6 +13,8 @@
 #include "tbs5930.h"
 #include "m88rs6060.h"
 
+#define TBS5930_FIRMWARE "dvb-usb-id5930.fw"
+
 #define TBS5930_READ_MSG 0
 #define TBS5930_WRITE_MSG 1
 
@@ -284,7 +286,7 @@ out:
 static struct dvb_usb_device_properties tbs5930_properties = {
 	.caps = DVB_USB_IS_AN_I2C_ADAPTER,
 	.usb_ctrl = DEVICE_SPECIFIC,
-	.firmware = "dvb-usb-id5930.fw",
+	.firmware = TBS5930_FIRMWARE,
 	.size_of_priv = sizeof(struct tbs5930_state),
 	.no_reconnect = 1,
 
@@ -383,3 +385,4 @@ MODULE_AUTHOR("Davin zhang<Davin@tbsdtv.com>");
 MODULE_DESCRIPTION("TurboSight TBS 5930 driver");
 MODULE_VERSION("1.0");
 MODULE_LICENSE("GPL");
+MODULE_FIRMWARE(TBS5930_FIRMWARE);
