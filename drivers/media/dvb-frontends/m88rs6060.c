@@ -5,10 +5,11 @@
  * Copyright (c) 2021 Davin zhang <Davin@tbsdtv.com> www.Turbosight.com
  *
 */
-#include <media/dvb_math.h>
 
 #include "m88rs6060_priv.h"
 #include <linux/mutex.h>
+#include <linux/math64.h>
+#include <media/dvb_math.h>
 #define HWTUNE
 
 static LIST_HEAD(m88rs6060list);
@@ -54,21 +55,18 @@ struct m88rs6060_dev {
 	u32 frequecy;    //khz
 	u64 post_bit_error;
 	u64 post_bit_count;
+	u32 pre_bit_error;	/* latest BER sample only (see read_status) */
+	u32 pre_bit_count;
+	unsigned long stats_next;	/* next time CNR/BER are read */
+	unsigned long gain_next;	/* next time the tuner gain is read */
+	s32 gain;			/* last tuner gain, 0.01 dB */
+	bool gain_valid;
+	s32 cnr_avg;			/* smoothed CNR, 0.001 dB */
+	bool cnr_avg_valid;
 	struct m88rs6060_base *base;
 	struct si5351_priv *priv;
 	bool newTP;
 
-};
-
-static u16 mes_log10[] = {
-	0, 3010, 4771, 6021, 6990, 7781, 8451, 9031, 9542, 10000,
-	10414, 10792, 11139, 11461, 11761, 12041, 12304, 12553, 12788, 13010,
-	13222, 13424, 13617, 13802, 13979, 14150, 14314, 14472, 14624, 14771,
-	14914, 15052, 15185, 15315, 15441, 15563, 15682, 15798, 15911, 16021,
-	16128, 16232, 16335, 16435, 16532, 16628, 16721, 16812, 16902, 16990,
-	17076, 17160, 17243, 17324, 17404, 17482, 17559, 17634, 17709, 17782,
-	17853, 17924, 17993, 18062, 18129, 18195, 18261, 18325, 18388, 18451,
-	18513, 18573, 18633, 18692, 18751, 18808, 18865, 18921, 18976, 19031
 };
 
 static u16 mes_loge[] = {
@@ -2018,6 +2016,19 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 	if (!dev->warm)
 		return -EAGAIN;
 
+	/* new transponder: restart the BER samples and the slow statistics */
+	dev->pre_bit_error = 0;
+	dev->pre_bit_count = 0;
+	dev->stats_next = jiffies;
+	dev->gain_next = jiffies;
+	dev->gain_valid = false;
+	dev->cnr_avg_valid = false;
+	c->pre_bit_error.len = 1;
+	c->pre_bit_error.stat[0].scale = FE_SCALE_COUNTER;
+	c->pre_bit_error.stat[0].uvalue = 0;
+	c->pre_bit_count.len = 1;
+	c->pre_bit_count.stat[0].scale = FE_SCALE_COUNTER;
+	c->pre_bit_count.stat[0].uvalue = 0;
 
 	if(dev->config.RF_switch)
 		dev->config.RF_switch(i2c,dev->config.num,0);  //
@@ -2713,6 +2724,16 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 	}
 	return 0;
 }
+/* BER in units of 1e-8 (errors * 1e8 / bits), used for DVBv3 and by userspace
+ * that only understands one value */
+static u32 m88rs6060_ber_1e8(u32 errors, u32 count)
+{
+	if (!count)
+		return 0;
+
+	return (u32)min_t(u64, div_u64((u64)errors * 100000000ULL, count), U32_MAX);
+}
+
 static int m88rs6060_read_status(struct dvb_frontend *fe,
 				 enum fe_status *status)
 {
@@ -2780,24 +2801,51 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 		mutex_unlock(&dev->priv->base1->i2c_mutex_ci);
 		dev->newTP = false;
 	}	
-	/*power of rf signal */
-	m88rs6060_get_gain(dev, c->frequency / 1000, &gain);
-	c->strength.len = 2;
-	c->strength.stat[0].scale = FE_SCALE_DECIBEL;
-	c->strength.stat[0].svalue = -gain * 10;
+	/*
+	 * Gain, CNR and BER cost a dozen i2c transfers over the USB bridge that
+	 * also carries the TS stream: read them at most once per second.
+	 */
+	if (time_before(jiffies, dev->stats_next))
+		goto stats_done;
+	dev->stats_next = jiffies + HZ;
 
-	c->strength.stat[1].scale = FE_SCALE_RELATIVE;
-	c->strength.stat[1].svalue = (100 + (-gain / 100)) * 656;
+	/*
+	 * Power of the RF signal: six tuner register reads (about 18 USB
+	 * transfers). The AGC settles once locked, so read it every 2 s then,
+	 * every second while searching/aiming, and keep the last value between.
+	 */
+	if (time_after_eq(jiffies, dev->gain_next)) {
+		if (!m88rs6060_get_gain(dev, c->frequency / 1000, &gain)) {
+			dev->gain = gain;
+			dev->gain_valid = true;
+		}
+		dev->gain_next = jiffies +
+			((dev->fe_status & FE_HAS_LOCK) ? 2 * HZ : HZ);
+	}
+
+	if (dev->gain_valid) {
+		gain = dev->gain;
+		c->strength.len = 2;
+		c->strength.stat[0].scale = FE_SCALE_DECIBEL;
+		c->strength.stat[0].svalue = -gain * 10;
+
+		c->strength.stat[1].scale = FE_SCALE_RELATIVE;
+		c->strength.stat[1].uvalue = clamp_t(s32, (100 + (-gain / 100)) * 656, 0, 0xffff);
+	} else {
+		c->strength.len = 1;
+		c->strength.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
+	}
 
 	c->cnr.len = 1;
 	c->cnr.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
 
 	if (dev->fe_status & FE_HAS_VITERBI) {
-		unsigned int cnr, noise, signal, noise_tot, signal_tot;
+		unsigned int noise, signal, noise_tot, signal_tot;
+		s32 cnr;
 
 		cnr = 0;
 		/* more iterations for more accurate estimation */
-#define M88rs6060_SNR_ITERATIONS 10
+#define M88rs6060_SNR_ITERATIONS 5
 
 		switch (c->delivery_system) {
 		case SYS_DVBS:
@@ -2810,7 +2858,8 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 
 				itmp += utmp;
 			}
-			temp = (u16) (itmp / 80);
+			/* average of the samples, divided by 8 */
+			temp = (u16)(itmp / (8 * M88rs6060_SNR_ITERATIONS));
 
 			if (temp > 32)
 				temp = 32;
@@ -2841,20 +2890,16 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 
 			noise = noise_tot / M88rs6060_SNR_ITERATIONS;
 			signal = signal_tot / M88rs6060_SNR_ITERATIONS;
-			if (signal == 0)
+			if (signal == 0) {
 				cnr = 0;
-			else if (noise == 0)
-				cnr = 19;
-			else if (signal > noise) {
-				itmp = signal / noise;
-				if (itmp > 80)
-					itmp = 80;
-				cnr = mes_log10[itmp - 1];
-			} else if (signal < noise) {
-				itmp = noise / signal;
-				if (itmp > 80)
-					itmp = 80;
-				cnr = mes_log10[itmp - 1];
+			} else if (noise == 0) {
+				cnr = 19000;	/* 19 dB cap, in 0.001 dB */
+			} else {
+				/* 10*log10(signal/noise) in 0.001 dB, full resolution, signed */
+				s64 d = (s64)intlog10(signal) - (s64)intlog10(noise);
+
+				cnr = clamp_t(s32, div_s64(d * 10000, 1 << 24),
+					      -19000, 19031);
 			}
 			break;
 		default:
@@ -2863,13 +2908,21 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 			goto err;
 		}
 
+		/* half the samples per poll, smoothed over polls instead */
+		if (dev->cnr_avg_valid)
+			cnr = (dev->cnr_avg + cnr) / 2;
+		dev->cnr_avg = cnr;
+		dev->cnr_avg_valid = true;
+
 		c->cnr.len = 2;
 		c->cnr.stat[0].scale = FE_SCALE_DECIBEL;
 		c->cnr.stat[0].svalue = cnr;
 		c->cnr.stat[1].scale = FE_SCALE_RELATIVE;
-		c->cnr.stat[1].uvalue = (cnr/100) * 328;
+		c->cnr.stat[1].uvalue = cnr > 0 ? (cnr / 100) * 328 : 0;
 		if (c->cnr.stat[1].uvalue > 0xffff)
 			c->cnr.stat[1].uvalue = 0xffff;
+	} else {
+		dev->cnr_avg_valid = false;
 	}
 
 	/* BER */
@@ -2894,7 +2947,9 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 				post_bit_count = 0x800000;
 				dev->post_bit_error += post_bit_error;
 				dev->post_bit_count += post_bit_count;
-				dev->dvbv3_ber = post_bit_error;
+				dev->dvbv3_ber = m88rs6060_ber_1e8(post_bit_error, post_bit_count);
+				dev->pre_bit_error = post_bit_error;
+				dev->pre_bit_count = post_bit_count;
 
 				/* restart measurement */
 				ret = regmap_write(dev->regmap, 0xd5, 0x82);
@@ -2920,7 +2975,9 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 				post_bit_count = 32 * utmp;	/* TODO: FEC */
 				dev->post_bit_error += post_bit_error;
 				dev->post_bit_count += post_bit_count;
-				dev->dvbv3_ber = post_bit_error;
+				dev->dvbv3_ber = m88rs6060_ber_1e8(post_bit_error, post_bit_count);
+				dev->pre_bit_error = post_bit_error;
+				dev->pre_bit_count = post_bit_count;
 
 				/* restart measurement */
 				ret = regmap_write(dev->regmap, 0xd1, 0x01);
@@ -2946,19 +3003,44 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 			goto err;
 		}
 
+		/*
+		 * pre counters hold the latest BER sample only, so that error/count
+		 * is the BER and both stay inside the 32 bit ints Tvheadend uses.
+		 * They are deliberately not monotonic; post_bit_* are running totals.
+		 */
+		c->pre_bit_error.stat[0].scale = FE_SCALE_COUNTER;
+		c->pre_bit_error.stat[0].uvalue = dev->pre_bit_error;
+		c->pre_bit_count.stat[0].scale = FE_SCALE_COUNTER;
+		c->pre_bit_count.stat[0].uvalue = dev->pre_bit_count;
+
 		c->post_bit_error.stat[0].scale = FE_SCALE_COUNTER;
 		c->post_bit_error.stat[0].uvalue = dev->post_bit_error;
 
 		c->post_bit_count.stat[0].scale = FE_SCALE_COUNTER;
 		c->post_bit_count.stat[0].uvalue = dev->post_bit_count;
 	} else {
+		/*
+		 * Keep the pre counters at FE_SCALE_COUNTER while unlocked:
+		 * Tvheadend disables a stat for the whole mux session if it
+		 * ever reads it as FE_SCALE_NOT_AVAILABLE.
+		 */
+		dev->pre_bit_error = 0;
+		dev->pre_bit_count = 0;
+		dev->dvbv3_ber = 0;
+		c->pre_bit_error.stat[0].scale = FE_SCALE_COUNTER;
+		c->pre_bit_error.stat[0].uvalue = 0;
+		c->pre_bit_count.stat[0].scale = FE_SCALE_COUNTER;
+		c->pre_bit_count.stat[0].uvalue = 0;
 		c->post_bit_error.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
 		c->post_bit_count.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
 	}
 
+	c->pre_bit_error.len = 1;
+	c->pre_bit_count.len = 1;
 	c->post_bit_error.len = 1;
 	c->post_bit_count.len = 1;
-	
+
+stats_done:
 	mutex_unlock(&dev->base->i2c_mutex);
 
 	return 0;
@@ -2983,12 +3065,11 @@ static int m88rs6060_read_snr(struct dvb_frontend *fe, u16 * snr)
 
 static int m88rs6060_read_ber(struct dvb_frontend *fe, u32 * ber)
 {
-	struct dtv_frontend_properties *p = &fe->dtv_property_cache;
+	struct i2c_client *client = fe->demodulator_priv;
+	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
 
-	if ( p->post_bit_error.stat[0].scale == FE_SCALE_COUNTER &&
-		p->post_bit_count.stat[0].scale == FE_SCALE_COUNTER )
-		*ber = (u32)p->post_bit_count.stat[0].uvalue ? (u32)p->post_bit_error.stat[0].uvalue /
-					(u32)p->post_bit_count.stat[0].uvalue : 0;
+	/* units of 1e-8, from the latest sample taken in read_status() */
+	*ber = (dev->fe_status & FE_HAS_LOCK) ? dev->dvbv3_ber : 0;
 
 	return 0;
 }
