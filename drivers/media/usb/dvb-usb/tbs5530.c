@@ -144,32 +144,23 @@ static struct i2c_algorithm tbs5530_i2c_algo = {
 
 static int tbs5530_read_mac_address(struct dvb_usb_device *d, u8 mac[6])
 {
-	int i,ret;
-	u8 ibuf[3] = {0, 0,0};
-	u8 eeprom[256], eepromline[16];
+	int i;
+	u8 ibuf[3];
 
-	for (i = 0; i < 256; i++) {
-		ibuf[0]=1;//lenth
-		ibuf[1]=0xa0;//eeprom addr
-		ibuf[2]=i;//register
-		ret = tbs5530_op_rw(d->udev, 0x90, 0, 0,
-					ibuf, 3, tbs5530_WRITE_MSG);
-		ret = tbs5530_op_rw(d->udev, 0x91, 0, 0,
-					ibuf, 1, tbs5530_READ_MSG);
-			if (ret < 0) {
-				err("read eeprom failed.");
-				return -1;
-			} else {
-				eepromline[i%16] = ibuf[0];
-				eeprom[i] = ibuf[0];
-			}
-
-			if ((i % 16) == 15) {
-				deb_xfer("%02x: ", i - 15);
-				debug_dump(eepromline, 16, deb_xfer);
-			}
+	/* the MAC lives at EEPROM offset 16..21: no need to dump all 256 bytes */
+	for (i = 0; i < 6; i++) {
+		ibuf[0] = 1;	/* length */
+		ibuf[1] = 0xa0;	/* eeprom addr */
+		ibuf[2] = 16 + i;	/* register */
+		if (tbs5530_op_rw(d->udev, 0x90, 0, 0, ibuf, 3,
+				  tbs5530_WRITE_MSG) != 3 ||
+		    tbs5530_op_rw(d->udev, 0x91, 0, 0, ibuf, 1,
+				  tbs5530_READ_MSG) != 1) {
+			err("read eeprom failed.");
+			return -EIO;
+		}
+		mac[i] = ibuf[0];
 	}
-	memcpy(mac, eeprom + 16, 6);
 	return 0;
 }
 
