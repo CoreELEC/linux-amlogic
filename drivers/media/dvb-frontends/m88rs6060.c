@@ -1016,7 +1016,7 @@ static int rs6060_set_reg(struct m88rs6060_dev *dev, u8 reg, u8 data)
 		.addr = dev->config.tuner_adr,.flags = 0,.buf = buf,.len = 2
 	};
 
-	val = 0x11;
+	val = dev->config.repeater_value;
 	ret = regmap_write(dev->regmap, 0x03, val);
 	if (ret)
 		dev_dbg(&dev->base->i2c->dev, "fail=%d\n", ret);
@@ -1075,6 +1075,18 @@ static int rs6060_get_reg(struct m88rs6060_dev *dev, u8 reg)
 
 }
 
+/* get_reg() returns a negative errno on failure, so never store it in a u8 */
+static int rs6060_read_reg(struct m88rs6060_dev *dev, u8 reg, u8 *val)
+{
+	int ret = rs6060_get_reg(dev, reg);
+
+	if (ret < 0)
+		return ret;
+
+	*val = ret;
+	return 0;
+}
+
 static int m88rs6060_fireware_download(struct m88rs6060_dev *dev, u8 reg,
 				       const u8 * data, int len)
 {
@@ -1093,7 +1105,7 @@ static int m88rs6060_fireware_download(struct m88rs6060_dev *dev, u8 reg,
 	if (ret != 1) {
 		dev_err(&i2c->dev,
 			"0x%02x (ret=%i, reg=0x%02x)\n",
-			dev->config.tuner_adr, ret, reg);
+			dev->config.demod_adr, ret, reg);
 		return -EREMOTEIO;
 	}
 
@@ -1306,6 +1318,7 @@ static int m88rs6060_get_gain(struct m88rs6060_dev *dev, u32 freq_MHz,
 	s32 delta = 0;
 
 	u8 reg5a, reg5f, reg77, reg76, reg3f;
+	int r;
 	u8 reg96 = 0;
 
 	u32 PGA2_cri_GS = 46, PGA2_crf_GS = 290, TIA_GS = 290;
@@ -1323,19 +1336,34 @@ static int m88rs6060_get_gain(struct m88rs6060_dev *dev, u32 freq_MHz,
 	u32 BBGS[13] =
 	    { 0, 296, 297, 295, 298, 302, 293, 292, 286, 294, 278, 298, 267 };
 
-	reg5a = rs6060_get_reg(dev, 0x5A);
-	RF_GC = reg5a & 0x0f;
+	r = rs6060_get_reg(dev, 0x5A);
+	if (r < 0)
+		return r;
+	reg5a = r;
+	RF_GC = min_t(u32, reg5a & 0x0f, ARRAY_SIZE(RFGS) - 1);
 
-	reg5f = rs6060_get_reg(dev, 0x5F);
-	IF_GC = reg5f & 0x0f;
+	r = rs6060_get_reg(dev, 0x5F);
+	if (r < 0)
+		return r;
+	reg5f = r;
+	IF_GC = min_t(u32, reg5f & 0x0f, ARRAY_SIZE(IFGS) - 1);
 
-	reg3f = rs6060_get_reg(dev, 0x3F);
+	r = rs6060_get_reg(dev, 0x3F);
+	if (r < 0)
+		return r;
+	reg3f = r;
 	TIA_GC = (reg3f >> 4) & 0x07;
 
-	reg77 = rs6060_get_reg(dev, 0x77);
-	BB_GC = (reg77 >> 4) & 0x0f;
+	r = rs6060_get_reg(dev, 0x77);
+	if (r < 0)
+		return r;
+	reg77 = r;
+	BB_GC = min_t(u32, (reg77 >> 4) & 0x0f, ARRAY_SIZE(BBGS) - 1);
 
-	reg76 = rs6060_get_reg(dev, 0x76);
+	r = rs6060_get_reg(dev, 0x76);
+	if (r < 0)
+		return r;
+	reg76 = r;
 	PGA2_GC = reg76 & 0x3f;
 	PGA2_cri = PGA2_GC >> 2;
 	PGA2_crf = PGA2_GC & 0x03;
@@ -1382,7 +1410,10 @@ static int m88rs6060_get_gain(struct m88rs6060_dev *dev, u32 freq_MHz,
 		delta = 1000;
 	}
 
-	reg96 = rs6060_get_reg(dev, 0x96);
+	r = rs6060_get_reg(dev, 0x96);
+	if (r < 0)
+		return r;
+	reg96 = r;
 	BB_Power = bb_list_dBm[(reg96 >> 4) & 0x0f][reg96 & 0x0f];
 	*p_gain = Total_Gain - delta - BB_Power;
 
@@ -1436,18 +1467,20 @@ static void m88rs6060_hard_rest(struct m88rs6060_dev *dev)
 	return;
 }
 
-static void rs6060_select_mclk(struct m88rs6060_dev *dev, u32 freq_MHz,
-			       u32 symbol_rate)
+static int rs6060_select_mclk(struct m88rs6060_dev *dev, u32 freq_MHz,
+			      u32 symbol_rate)
 {
 	u32 adc_freq_MHz[3] = { 96, 93, 99 };
 	u8 reg16_list[3] = { 96, 92, 100 }, reg15, reg16;
+	u32 mclk = 96000;
+	int ret;
 	u32 offset_MHz[3];
 	u32 max_offset = 0;
 	int i = 0;
 	reg16 = 96;
-	dev->mclk = 96000;
 	if (symbol_rate >= 46000) {
-		dev->mclk = 99000;
+		/* high symbol rates: fixed 99 MHz ADC clock */
+		mclk = 99000;
 		reg16 = 100;
 	} else {
 		for (i = 0; i < 3; i++) {
@@ -1460,36 +1493,50 @@ static void rs6060_select_mclk(struct m88rs6060_dev *dev, u32 freq_MHz,
 
 				max_offset = offset_MHz[i];
 				reg16 = reg16_list[i];
-				dev->mclk = adc_freq_MHz[i] * 1000;
+				mclk = adc_freq_MHz[i] * 1000;
 
 			}
 
 		}
-
 	}
-	reg15 = rs6060_get_reg(dev, 0x15);
-	reg15 &= ~0x1;
-	rs6060_set_reg(dev, 0x15, reg15);
-	rs6060_set_reg(dev, 0x16, reg16);
-	rs6060_set_reg(dev, 0x17, 0xc1);
-	rs6060_set_reg(dev, 0x17, 0x81);
 
+	ret = rs6060_read_reg(dev, 0x15, &reg15);
+	if (ret)
+		return ret;
+	reg15 &= ~0x1;
+
+	ret = rs6060_set_reg(dev, 0x15, reg15);
+	if (!ret)
+		ret = rs6060_set_reg(dev, 0x16, reg16);
+	if (!ret)
+		ret = rs6060_set_reg(dev, 0x17, 0xc1);
+	if (!ret)
+		ret = rs6060_set_reg(dev, 0x17, 0x81);
+	if (ret)
+		return ret;
+
+	/* only now does the driver's idea of the clock match the chip */
+	dev->mclk = mclk;
 	msleep(5);
 
-	return;
-
+	return 0;
 }
 
-static void rs6060_set_ts_mclk(struct m88rs6060_dev *dev, u32 mclk)
+static int rs6060_set_ts_mclk(struct m88rs6060_dev *dev, u32 mclk)
 {
 	u8 reg15, reg16, reg1D, reg1E, reg1F, tmp;
 	u8 sm, f0 = 0, f1 = 0, f2 = 0, f3 = 0;
 	u16 pll_div_fb, N;
 	u32 div;
+	int ret;
 
-	reg15 = rs6060_get_reg(dev, 0x15);
-	reg16 = rs6060_get_reg(dev, 0x16);
-	reg1D = rs6060_get_reg(dev, 0x1d);
+	ret = rs6060_read_reg(dev, 0x15, &reg15);
+	if (!ret)
+		ret = rs6060_read_reg(dev, 0x16, &reg16);
+	if (!ret)
+		ret = rs6060_read_reg(dev, 0x1d, &reg1D);
+	if (ret)
+		return ret;
 
 	if (dev->config.ts_mode != MtFeTsOutMode_Serial) {
 		if (reg16 == 92) {
@@ -1616,11 +1663,16 @@ static void rs6060_set_ts_mclk(struct m88rs6060_dev *dev, u32 mclk)
 	reg1E = ((f3 << 4) + f2) & 0xFF;
 	reg1F = ((f1 << 4) + f0) & 0xFF;
 
-	rs6060_set_reg(dev, 0x1d, reg1D);
-	rs6060_set_reg(dev, 0x1e, reg1E);
-	rs6060_set_reg(dev, 0x1f, reg1F);
-	msleep(1);
+	ret = rs6060_set_reg(dev, 0x1d, reg1D);
+	if (!ret)
+		ret = rs6060_set_reg(dev, 0x1e, reg1E);
+	if (!ret)
+		ret = rs6060_set_reg(dev, 0x1f, reg1F);
+	if (ret)
+		return ret;
 
+	msleep(1);
+	return 0;
 }
 static int rs6060_get_ts_mclk(struct m88rs6060_dev *dev,u32*mclk )
 {
@@ -1628,15 +1680,22 @@ static int rs6060_get_ts_mclk(struct m88rs6060_dev *dev,u32*mclk )
 	u8 sm, f0, f1, f2, f3;
 	u16 pll_div_fb, N;
 	u32 MCLK_KHz;
+	int ret;
 
 
 	*mclk = MT_FE_MCLK_KHZ;
 
-	reg15 = rs6060_get_reg(dev, 0x15);
-	reg16 = rs6060_get_reg(dev, 0x16);
-	reg1D = rs6060_get_reg(dev, 0x1d);
-	reg1E = rs6060_get_reg(dev, 0x1e);
-	reg1F = rs6060_get_reg(dev, 0x1f);
+	ret = rs6060_read_reg(dev, 0x15, &reg15);
+	if (!ret)
+		ret = rs6060_read_reg(dev, 0x16, &reg16);
+	if (!ret)
+		ret = rs6060_read_reg(dev, 0x1d, &reg1D);
+	if (!ret)
+		ret = rs6060_read_reg(dev, 0x1e, &reg1E);
+	if (!ret)
+		ret = rs6060_read_reg(dev, 0x1f, &reg1F);
+	if (ret)
+		return ret;
 
 	MCLK_KHz = 9000;
 	pll_div_fb = reg15 & 0x01;
@@ -1687,6 +1746,7 @@ static int rs6060_set_pll_freq(struct m88rs6060_dev *dev, u32 tuner_freq_MHz)
 	    div1p5m, lodiv_en_opt_div2;
 	u8 reg27, reg29;
 	u8 tmp;
+	int ret;
 
 	fcry_KHz = dev->config.clk / 1000;	/*tuner crycle */
 	if (fcry_KHz == 27000) {
@@ -1802,7 +1862,9 @@ static int rs6060_set_pll_freq(struct m88rs6060_dev *dev, u32 tuner_freq_MHz)
 
 	rs6060_set_reg(dev, 0x39, refDiv2);
 
-	tmp = rs6060_get_reg(dev, 0x3d);
+	ret = rs6060_read_reg(dev, 0x3d, &tmp);
+	if (ret)
+		return ret;
 	if (lodiv_en_opt_div2 == 1)
 		tmp |= 0x80;
 	else
@@ -1987,7 +2049,9 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 	}
 
 	regmap_write(dev->regmap, 0x6, 0xe0);
-	rs6060_select_mclk(dev, realFreq / 1000, symbol_rate_KSs);
+	ret = rs6060_select_mclk(dev, realFreq / 1000, symbol_rate_KSs);
+	if (ret)
+		goto err;
 	if (dev->mclk == 93000)
 		regmap_write(dev->regmap, 0xa0, 0x42);
 	else if (dev->mclk == 96000)
@@ -2000,7 +2064,9 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 		regmap_write(dev->regmap, 0xa0, 0x44);
 
 	regmap_read(dev->regmap, 0xfd, &tmp);
-	rs6060_set_ts_mclk(dev, target_mclk);
+	ret = rs6060_set_ts_mclk(dev, target_mclk);
+	if (ret)
+		goto err;
 	regmap_write(dev->regmap, 0x6, 0x0);
 	msleep(10);
 
@@ -2351,6 +2417,7 @@ static int rs6060_select_xm(struct m88rs6060_dev*dev,u32 *xm_KHz)
 {
 	u32 symbol_rate = 0;
 	u8 reg16;
+	int ret;
 	u32 offset_KHz[8] = {0};
 	u32 max_offset = 0;
 	u8 i, xm_line, xm_cnt = 5;
@@ -2372,7 +2439,9 @@ static int rs6060_select_xm(struct m88rs6060_dev*dev,u32 *xm_KHz)
 	symbol_rate *= 110;
 	symbol_rate /= 100;
 
-	reg16 = rs6060_get_reg(dev, 0x16);
+	ret = rs6060_read_reg(dev, 0x16, &reg16);
+	if (ret)
+		return ret;
 
 	if(reg16 == 92){
 		xm_line = 1;
@@ -2416,6 +2485,7 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 {
 	struct i2c_adapter *i2c = dev->base->i2c;
 	unsigned mod_fac,tmp1,tmp2,val;
+	int ret;
 	u32 input_datarate,locked_sym_rate_KSs;
 	u32 Mclk_KHz = 96000,iSerialMclkHz;
 	u16 divid_ratio = 0;
@@ -2484,20 +2554,29 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 
 		}
 
-		rs6060_get_ts_mclk(dev,&Mclk_KHz);
+		ret = rs6060_get_ts_mclk(dev, &Mclk_KHz);
+		if (ret)
+			return ret;
 		if(dev->config.ts_mode==MtFeTsOutMode_Serial){
 			u32 target_mclk = Mclk_KHz;
 			input_datarate*=8;
 
 			target_mclk = input_datarate;
-			rs6060_select_xm(dev,&target_mclk);
+			ret = rs6060_select_xm(dev, &target_mclk);
+			if (ret)
+				return ret;
 			if(target_mclk != Mclk_KHz){
-				regmap_write(dev->regmap,0x06,0xe0);
-				rs6060_set_ts_mclk(dev,target_mclk);
-				regmap_write(dev->regmap,0x06,0x00);
+				regmap_write(dev->regmap, 0x06, 0xe0);
+				ret = rs6060_set_ts_mclk(dev, target_mclk);
+				/* never leave the demod held in reset */
+				regmap_write(dev->regmap, 0x06, 0x00);
+				if (ret)
+					return ret;
 			}
 
-			rs6060_get_ts_mclk(dev,&iSerialMclkHz);
+			ret = rs6060_get_ts_mclk(dev, &iSerialMclkHz);
+			if (ret)
+				return ret;
 			if(iSerialMclkHz>116000)
 				regmap_write(dev->regmap,0x0a,0x01);
 			else
@@ -2558,21 +2637,30 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 		case MtFeCodeRate_7_8:		input_datarate = locked_sym_rate_KSs*mod_fac*7/8/8;		break;
 		default:			input_datarate = locked_sym_rate_KSs*mod_fac*3/4/8;		break;
 	  }
-		rs6060_get_ts_mclk(dev,&Mclk_KHz);
+		ret = rs6060_get_ts_mclk(dev, &Mclk_KHz);
+		if (ret)
+			return ret;
 
 		if(dev->config.ts_mode==MtFeTsOutMode_Serial){
 			u32 target_mclk = Mclk_KHz;
 			input_datarate*=8;
 
 		//	target_mclk = input_datarate;
-				rs6060_select_xm(dev,&target_mclk);
+				ret = rs6060_select_xm(dev, &target_mclk);
+				if (ret)
+					return ret;
 			if(target_mclk != Mclk_KHz){
-				regmap_write(dev->regmap,0x06,0xe0);
-				rs6060_set_ts_mclk(dev,target_mclk);
-				regmap_write(dev->regmap,0x06,0x00);
+				regmap_write(dev->regmap, 0x06, 0xe0);
+				ret = rs6060_set_ts_mclk(dev, target_mclk);
+				/* never leave the demod held in reset */
+				regmap_write(dev->regmap, 0x06, 0x00);
+				if (ret)
+					return ret;
 			}
 
-			rs6060_get_ts_mclk(dev,&iSerialMclkHz);
+			ret = rs6060_get_ts_mclk(dev, &iSerialMclkHz);
+			if (ret)
+				return ret;
 			if(iSerialMclkHz>116000)
 				regmap_write(dev->regmap,0x0a,0x01);
 			else
