@@ -42,7 +42,7 @@ static int tbs5930_op_rw(struct usb_device *dev, u8 request, u16 value,
 	unsigned int pipe = (flags == TBS5930_READ_MSG) ?
 			usb_rcvctrlpipe(dev, 0) : usb_sndctrlpipe(dev, 0);
 	u8 request_type = (flags == TBS5930_READ_MSG) ? USB_DIR_IN : USB_DIR_OUT;
-	u8buf = kmalloc(len, GFP_KERNEL);
+	u8buf = kzalloc(len, GFP_KERNEL);
 	if (!u8buf)
 		return -ENOMEM;
 
@@ -51,7 +51,8 @@ static int tbs5930_op_rw(struct usb_device *dev, u8 request, u16 value,
 	ret = usb_control_msg(dev, pipe, request, request_type | USB_TYPE_VENDOR,
 				value, index , u8buf, len, 2000);
 
-	if (flags == TBS5930_READ_MSG)
+	/* never hand back bytes the device did not deliver */
+	if (flags == TBS5930_READ_MSG && ret == len)
 		memcpy(data, u8buf, len);
 	kfree(u8buf);
 	return ret;
@@ -63,6 +64,7 @@ static int tbs5930_i2c_transfer(struct i2c_adapter *adap,
 {
 	struct dvb_usb_device *d = i2c_get_adapdata(adap);
 	int i = 0;
+	int ret = num;
 	u8 buf6[35];
 	u8 inbuf[35];
 
@@ -73,32 +75,57 @@ static int tbs5930_i2c_transfer(struct i2c_adapter *adap,
 
 	switch (num) {
 	case 2:
+		/* register write followed by a read */
+		/* the bridge can only send a single register byte */
+		if (msg[0].len != 1 || (msg[0].flags & I2C_M_RD) ||
+		    msg[0].addr != msg[1].addr ||
+		    !(msg[1].flags & I2C_M_RD) ||
+		    msg[1].len < 1 || msg[1].len > sizeof(inbuf)) {
+			ret = -EINVAL;
+			break;
+		}
 		buf6[0]=msg[1].len;//lenth
 		buf6[1]=msg[0].addr<<1;//demod addr
 		//register
 		buf6[2] = msg[0].buf[0];
 
-		tbs5930_op_rw(d->udev, 0x90, 0, 0,
-					buf6, 3, TBS5930_WRITE_MSG);
+		if (tbs5930_op_rw(d->udev, 0x90, 0, 0,
+				buf6, 3, TBS5930_WRITE_MSG) != 3) {
+			ret = -EREMOTEIO;
+			break;
+		}
 		//msleep(5);
-		tbs5930_op_rw(d->udev, 0x91, 0, 0,
-					inbuf, buf6[0], TBS5930_READ_MSG);
+		if (tbs5930_op_rw(d->udev, 0x91, 0, 0,
+				inbuf, buf6[0], TBS5930_READ_MSG) != buf6[0]) {
+			ret = -EREMOTEIO;
+			break;
+		}
 		memcpy(msg[1].buf, inbuf, msg[1].len);
 
 		break;
 	case 1:
+		if ((msg[0].flags & I2C_M_RD) ||
+		    msg[0].len + 2 > sizeof(buf6)) {
+			ret = -EINVAL;
+			break;
+		}
 		buf6[0] = msg[0].len+1;//lenth
 		buf6[1] = msg[0].addr<<1;//addr
 		for(i=0;i<msg[0].len;i++) {
 			buf6[2+i] = msg[0].buf[i];//register
 		}
-		tbs5930_op_rw(d->udev, 0x80, 0, 0,
-			buf6, msg[0].len+2, TBS5930_WRITE_MSG);
+		if (tbs5930_op_rw(d->udev, 0x80, 0, 0,
+				buf6, msg[0].len+2, TBS5930_WRITE_MSG) !=
+				msg[0].len + 2)
+			ret = -EREMOTEIO;
+		break;
+	default:
+		ret = -EOPNOTSUPP;
 		break;
 	}
 
 	mutex_unlock(&d->i2c_mutex);
-	return num;
+	return ret;
 }
 
 static u32 tbs5930_i2c_func(struct i2c_adapter *adapter)
