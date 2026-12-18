@@ -29,6 +29,7 @@ struct si5351_priv{
 	u32 plla_freq;
 	u32 pllb_freq;
 };
+static DEFINE_MUTEX(m88rs6060_list_mutex);
 struct m88rs6060_base{
 	struct list_head m88rs6060list;
 	struct mutex i2c_mutex;
@@ -3523,6 +3524,14 @@ static int m88rs6060_ready(struct m88rs6060_dev *dev)
 
 	//reset the hardware and wake up the demod and tuner;
 	m88rs6060_hard_rest(dev);
+	rs6060_init(dev);
+
+	ret = regmap_write(dev->regmap, 0x07, 0xe0);	//global reset ,diseqc and fec reset
+	if (ret)
+		goto err;
+	ret = regmap_write(dev->regmap, 0x07, 0x00);
+	if (ret)
+		goto err;
 
 	/* cold state - try to download firmware */
 	dev_info(&i2c->dev, "found a '%s' in cold state\n",
@@ -3535,13 +3544,19 @@ static int m88rs6060_ready(struct m88rs6060_dev *dev)
 		goto err;
 	}
 
+	if (firmware->size < 3) {
+		dev_err(&i2c->dev, "firmware file '%s' is empty/truncated\n", name);
+		ret = -EINVAL;
+		goto err_release_firmware;
+	}
+
 	dev_info(&i2c->dev, "downloading firmware from file '%s'\n", name);
 
 	ret = regmap_write(dev->regmap, 0xb2, 0x01);
 	if (ret)
 		goto err_release_firmware;
 
-	dev_dbg(&i2c->dev, " firmware size  = %lu data %02x %02x %02x\n",
+	dev_dbg(&i2c->dev, " firmware size  = %zu data %02x %02x %02x\n",
 		 firmware->size, firmware->data[0], firmware->data[1],
 		 firmware->data[2]);
 
@@ -3622,6 +3637,9 @@ static int m88rs6060_probe(struct i2c_client *client)
 		.val_bits = 8,
 	};
 
+	if (!cfg || !cfg->fe)
+		return -EINVAL;
+
 	dev_dbg(&client->dev, "\n");
 
 	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
@@ -3653,17 +3671,27 @@ static int m88rs6060_probe(struct i2c_client *client)
 	dev->config.HAS_CI = cfg->HAS_CI;
 	dev->config.num = cfg->num;
 	dev->newTP = 0;
-	
+
+	/* m88rs6060_fireware_download() copies i2c_wr_max - 1 bytes into buf[70] */
+	if (dev->config.i2c_wr_max < 2 || dev->config.i2c_wr_max > 70) {
+		ret = -EINVAL;
+		goto err_kfree;
+	}
+
 
 	//for i2c
+	mutex_lock(&m88rs6060_list_mutex);
 	base = match_base(client->adapter,client->addr);
 	if(base){
 		base->count++;
 		dev->base = base;
 	}else{
 		base = kzalloc(sizeof(struct m88rs6060_base),GFP_KERNEL);
-		if(!base)
+		if(!base) {
+			mutex_unlock(&m88rs6060_list_mutex);
+			ret = -ENOMEM;
 			goto err_kfree;
+		}
 		base->i2c = client->adapter;
 		base->count = 1;
 		base->adr = client->addr;
@@ -3671,7 +3699,8 @@ static int m88rs6060_probe(struct i2c_client *client)
 		list_add(&base->m88rs6060list,&m88rs6060list);
 		dev->base= base;
 	}
-	
+	mutex_unlock(&m88rs6060_list_mutex);
+
 	dev->regmap = regmap_init_i2c(client, &regmap_config);
 	if (IS_ERR(dev->regmap)) {
 		ret = PTR_ERR(dev->regmap);
@@ -3690,7 +3719,6 @@ static int m88rs6060_probe(struct i2c_client *client)
 	dev->mclk = 96000;
 
 	memcpy(&dev->fe.ops, &m88rs6060_ops, sizeof(struct dvb_frontend_ops));
-	*cfg->fe = &dev->fe;
 	dev->fe_status = 0;
 
 	if(dev->config.HAS_CI){  //for 6910SECI
@@ -3740,19 +3768,26 @@ static int m88rs6060_probe(struct i2c_client *client)
 	dev->warm = false;
 
 	dev_dbg(&client->dev, "found the chip of %s.", m88rs6060_ops.info.name);
-	//ready chip
-	m88rs6060_ready(dev);
-	 
+	//ready chip: a missing/failed firmware download must fail the probe
+	ret = m88rs6060_ready(dev);
+	if (ret)
+		goto err_regmap_exit;
+
+	/* publish the frontend only now that the chip is usable */
+	*cfg->fe = &dev->fe;
+
 	return 0;
 
  err_regmap_exit:
 	regmap_exit(dev->regmap);
  err_base_kfree:
+	mutex_lock(&m88rs6060_list_mutex);
 	base->count--;
 	if (base->count==0) {
 		list_del(&base->m88rs6060list);
 		kfree(base);
 	}
+	mutex_unlock(&m88rs6060_list_mutex);
  err_kfree:
 	kfree(dev);
 
@@ -3766,6 +3801,7 @@ static int m88rs6060_remove(struct i2c_client *client)
 
 	dev_dbg(&client->dev, "\n");
 
+	mutex_lock(&m88rs6060_list_mutex);
 	dev->base->count --;
 	if(dev->base->count==0)
 	{
@@ -3779,6 +3815,7 @@ static int m88rs6060_remove(struct i2c_client *client)
 			kfree(dev->priv);	 
 		}
 	}
+	mutex_unlock(&m88rs6060_list_mutex);
 	regmap_exit(dev->regmap);
 	dev->fe.ops.release = NULL;
 	dev->fe.demodulator_priv = NULL;
