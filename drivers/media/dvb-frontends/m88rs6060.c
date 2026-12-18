@@ -2004,18 +2004,19 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 	u8 pls[] = { 0x1, 0, 0 }, isi;
 	u8 buf[2];
 	int i = 0, j = 0;
-	unsigned tsid[16];
+	unsigned tsid[16] = { 0 };
 	bool mis = false;
+	bool is_s2 = (c->delivery_system == SYS_DVBS2);
 
 	dev_dbg(&i2c->dev,
 		 "delivery_system=%u modulation=%u frequency=%u bandwidth_hz=%u symbol_rate=%u inversion=%u stream_id=%d\n",
 		 c->delivery_system, c->modulation, c->frequency,
 		 c->bandwidth_hz, c->symbol_rate, c->inversion, c->stream_id);
 
-	if (!dev->warm) {
-		ret = -EAGAIN;
-		goto err;
-	}
+	/* i2c_mutex is not held yet: do not go through the unlocking error path */
+	if (!dev->warm)
+		return -EAGAIN;
+
 
 	if(dev->config.RF_switch)
 		dev->config.RF_switch(i2c,dev->config.num,0);  //
@@ -2044,8 +2045,8 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 		regmap_write(dev->regmap, 0xb2, 0x0);
 	}
 	if (c->symbol_rate < 5000000) {
-		lpf_offset_KHz = 3000;
-		realFreq = c->frequency + 3000;
+		lpf_offset_KHz = FREQ_OFFSET_AT_SMALL_SYM_RATE_KHz;
+		realFreq = c->frequency + FREQ_OFFSET_AT_SMALL_SYM_RATE_KHz;
 	}
 
 	regmap_write(dev->regmap, 0x6, 0xe0);
@@ -2087,10 +2088,12 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 	regmap_write(dev->regmap, 0xb2, 0x1);
 	regmap_write(dev->regmap, 0x00, 0x1);
 
-	for (i = 0; i < (sizeof(rs6060_reg_tbl_def) / 2); i++)
-		ret =
-		    regmap_write(dev->regmap, rs6060_reg_tbl_def[i].reg,
-				 rs6060_reg_tbl_def[i].val);
+	for (i = 0; i < ARRAY_SIZE(rs6060_reg_tbl_def); i++) {
+		ret = regmap_write(dev->regmap, rs6060_reg_tbl_def[i].reg,
+				   rs6060_reg_tbl_def[i].val);
+		if (ret)
+			break;
+	}
 
 	if (ret)
 		goto err;
@@ -2215,16 +2218,18 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 	rs6060_set_reg(dev, 0x5c, 0xf4);
 	rs6060_set_reg(dev, 0x60, 0xcb);
 
+	/* same lock masks as read_status(), so extra status bits do not hide a lock */
+	tmp1 = 0;
 	for (i = 0; i < 150; i++) {
-		regmap_read(dev->regmap, 0x8, &tmp);
-		regmap_read(dev->regmap, 0xd, &tmp1);
+		if (regmap_read(dev->regmap, 0xd, &tmp1))
+			tmp1 = 0;
 
-		if ((tmp1 == 0x8f) || (tmp1 == 0xf7))
+		if (is_s2 ? (tmp1 & 0x8f) == 0x8f : (tmp1 & 0xf7) == 0xf7)
 			break;
 		msleep(20);
 	}
 
-	if (tmp1 == 0x8f) {
+	if (is_s2 && (tmp1 & 0x8f) == 0x8f) {
 		regmap_read(dev->regmap, 0x89, &tmp);
 		regmap_read(dev->regmap, 0xca, &tmp1);
 		tmp &= 0x80;
@@ -2237,6 +2242,9 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 		msleep(20);
 		regmap_read(dev->regmap, 0xf1, &tmp1);
 		tmp1 &= 0x1f;
+		/* the chip can report up to 31 streams, tsid[] holds 16 */
+		if (tmp1 > ARRAY_SIZE(tsid))
+			tmp1 = ARRAY_SIZE(tsid);
 		dev_dbg(&i2c->dev, "ISI cnt = %d \n", tmp1);
 		for (j = 0; j < tmp1; j++) {
 			regmap_write(dev->regmap, 0xf2, j);
@@ -2251,7 +2259,7 @@ static int m88rs6060_set_frontend(struct dvb_frontend *fe)
 
 		if (mis)
 			regmap_write(dev->regmap, 0xf5, isi);
-		else
+		else if (tmp1 > 0)
 			regmap_write(dev->regmap, 0xf5, tsid[0]);
 	}
 
@@ -2316,8 +2324,8 @@ static int m88rs6060_get_sym_rate(struct m88rs6060_dev *dev,
 static int m88rs6060_get_channel_info(struct m88rs6060_dev *dev,
 						struct MT_FE_CHAN_INFO_DVBS2*p_info)
 {
-	unsigned tmp,val_0x17,val_0x18,ucPLSCode;
-	
+	unsigned tmp,val_0x17,val_0x18,ucPLSCode = 0;
+
 	regmap_read(dev->regmap,0x08,&tmp);
 	if((tmp&0x08)==0x08){    //dvbs2 signal
 
@@ -2489,8 +2497,8 @@ static int m88rs6060_set_clock_ratio(struct m88rs6060_dev *dev )
 	u32 input_datarate,locked_sym_rate_KSs;
 	u32 Mclk_KHz = 96000,iSerialMclkHz;
 	u16 divid_ratio = 0;
-	struct MT_FE_CHAN_INFO_DVBS2 p_info;
-	
+	struct MT_FE_CHAN_INFO_DVBS2 p_info = {};
+
 	m88rs6060_get_sym_rate(dev,&locked_sym_rate_KSs);
 
 	regmap_read(dev->regmap,0x9d,&val);
@@ -2720,10 +2728,10 @@ static int m88rs6060_read_status(struct dvb_frontend *fe,
 
 	*status = 0;
 
-	if (!dev->warm) {
-		ret = -EAGAIN;
-		goto err;
-	}
+	/* i2c_mutex is not held yet: do not go through the unlocking error path */
+	if (!dev->warm)
+		return -EAGAIN;
+
 	mutex_lock(&dev->base->i2c_mutex);
 	switch (c->delivery_system) {
 	case SYS_DVBS:
@@ -3261,21 +3269,22 @@ static int m88rs6060_tune(struct dvb_frontend *fe, bool re_tune,
 	if (r)
 		return r;
 
-	if (*status & FE_HAS_LOCK)
-		return 0;
-
 	return 0;
 }
 static int m88rs6060_get_frontend(struct dvb_frontend *fe, struct dtv_frontend_properties *p)
 {
 	struct i2c_client *client = fe->demodulator_priv;
 	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
-	struct i2c_adapter *i2c = dev->base->i2c;
-	struct MT_FE_CHAN_INFO_DVBS2 p_info;
-	
-	
+	struct MT_FE_CHAN_INFO_DVBS2 p_info = {};
+
+	/* nothing to report before lock: keep the requested parameters */
+	if (!dev->warm || !(dev->fe_status & FE_HAS_LOCK))
+		return 0;
+
+	mutex_lock(&dev->base->i2c_mutex);
 	m88rs6060_get_channel_info(dev,&p_info);
-	
+	mutex_unlock(&dev->base->i2c_mutex);
+
 	switch(p_info.mod_mode)
         {
             case MtFeModMode_8psk:
@@ -3342,7 +3351,8 @@ static int m88rs6060_get_frontend(struct dvb_frontend *fe, struct dtv_frontend_p
 			default:
 				p->rolloff = ROLLOFF_AUTO;break;
 		}
-		p->inversion = (p_info.is_spectrum_inv -1) ?INVERSION_ON : INVERSION_OFF;
+		p->inversion = (p_info.is_spectrum_inv == MtFeSpectrum_Inversion) ?
+				INVERSION_ON : INVERSION_OFF;
 
  return 0;
 }
