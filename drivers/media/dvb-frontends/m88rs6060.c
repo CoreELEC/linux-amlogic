@@ -3006,7 +3006,7 @@ static int m88rs6060_read_signal_strength(struct dvb_frontend *fe,
 	return 0;
 }
 
-static int m88rs6060_set_voltage(struct dvb_frontend*fe,
+static int __m88rs6060_set_voltage(struct dvb_frontend*fe,
 								enum fe_sec_voltage voltage)
 {
 		struct i2c_client *client = fe->demodulator_priv;
@@ -3030,6 +3030,8 @@ static int m88rs6060_set_voltage(struct dvb_frontend*fe,
 			voltage_sel = 0;
 			lnb_power = 0;
 			break;
+		default:
+			return -EINVAL;
 	}
 	utmp = lnb_power << 1 | voltage_sel << 0;
 	ret = m88rs6060_update_bits(dev, 0xa2, 0x03, utmp);
@@ -3043,7 +3045,7 @@ err:
 
 }
 
-static int m88rs6060_set_tone(struct dvb_frontend *fe,
+static int __m88rs6060_set_tone(struct dvb_frontend *fe,
 			      enum fe_sec_tone_mode fe_sec_tone_mode)
 {
 		struct i2c_client *client = fe->demodulator_priv;
@@ -3091,7 +3093,7 @@ static int m88rs6060_set_tone(struct dvb_frontend *fe,
 	return ret;
 }
 
-static int m88rs6060_diseqc_send_master_cmd(struct dvb_frontend *fe, struct dvb_diseqc_master_cmd
+static int __m88rs6060_diseqc_send_master_cmd(struct dvb_frontend *fe, struct dvb_diseqc_master_cmd
 					    *diseqc_cmd)
 {
 		struct i2c_client *client = fe->demodulator_priv;
@@ -3171,7 +3173,7 @@ static int m88rs6060_diseqc_send_master_cmd(struct dvb_frontend *fe, struct dvb_
 	return ret;
 }
 
-static int m88rs6060_diseqc_send_burst(struct dvb_frontend *fe,
+static int __m88rs6060_diseqc_send_burst(struct dvb_frontend *fe,
 				       enum fe_sec_mini_cmd fe_sec_mini_cmd)
 {
 	struct i2c_client *client = fe->demodulator_priv;
@@ -3248,6 +3250,54 @@ static int m88rs6060_diseqc_send_burst(struct dvb_frontend *fe,
 	return 0;
  err:
 	dev_dbg(&i2c->dev, "failed=%d\n", ret);
+	return ret;
+}
+
+static int m88rs6060_set_voltage(struct dvb_frontend *fe, enum fe_sec_voltage voltage)
+{
+	struct i2c_client *client = fe->demodulator_priv;
+	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
+	int ret;
+
+	mutex_lock(&dev->base->i2c_mutex);
+	ret = __m88rs6060_set_voltage(fe, voltage);
+	mutex_unlock(&dev->base->i2c_mutex);
+	return ret;
+}
+
+static int m88rs6060_set_tone(struct dvb_frontend *fe, enum fe_sec_tone_mode mode)
+{
+	struct i2c_client *client = fe->demodulator_priv;
+	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
+	int ret;
+
+	mutex_lock(&dev->base->i2c_mutex);
+	ret = __m88rs6060_set_tone(fe, mode);
+	mutex_unlock(&dev->base->i2c_mutex);
+	return ret;
+}
+
+static int m88rs6060_diseqc_send_master_cmd(struct dvb_frontend *fe, struct dvb_diseqc_master_cmd *cmd)
+{
+	struct i2c_client *client = fe->demodulator_priv;
+	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
+	int ret;
+
+	mutex_lock(&dev->base->i2c_mutex);
+	ret = __m88rs6060_diseqc_send_master_cmd(fe, cmd);
+	mutex_unlock(&dev->base->i2c_mutex);
+	return ret;
+}
+
+static int m88rs6060_diseqc_send_burst(struct dvb_frontend *fe, enum fe_sec_mini_cmd mini)
+{
+	struct i2c_client *client = fe->demodulator_priv;
+	struct m88rs6060_dev *dev = i2c_get_clientdata(client);
+	int ret;
+
+	mutex_lock(&dev->base->i2c_mutex);
+	ret = __m88rs6060_diseqc_send_burst(fe, mini);
+	mutex_unlock(&dev->base->i2c_mutex);
 	return ret;
 }
 
