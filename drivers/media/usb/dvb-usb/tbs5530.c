@@ -210,28 +210,24 @@ static int tbs5530_frontend_cxd2878_attach(struct dvb_usb_adapter *adap)
 {
 	struct dvb_usb_device *d = adap->dev;
 
-	//u8 buf[20];
-
-
 	/* attach frontend */
 	adap->fe_adap[0].fe = dvb_attach(cxd2878_attach, &tbs5530_cfg, &d->i2c_adap);
 
-	if(adap->fe_adap[0].fe!=NULL){
-		strlcpy(adap->fe_adap[0].fe->ops.info.name,d->props.devices[0].name,60);
-		strcat(adap->fe_adap[0].fe->ops.info.name," DVB-T/T2/C/C2,ISDB-T/C,ATSC1.0");
+	if (adap->fe_adap[0].fe != NULL) {
+		char *name = adap->fe_adap[0].fe->ops.info.name;
+
+		scnprintf(name, sizeof(adap->fe_adap[0].fe->ops.info.name),
+			  "%.59s DVB-T/T2/C/C2,ISDB-T/C,ATSC1.0",
+			  d->props.devices[0].name);
 		return 0;
-		}
-
-//	strlcpy(adap->fe_adap[0].fe->ops.info.name,d->props.devices[0].name,52);
-
-//	strlcpy(adap->fe_adap[0].fe2->ops.info.name,d->props.devices[0].name,52);
-//	strcat(adap->fe_adap[0].fe2->ops.info.name," DVB-S/S2/S2X");
+	}
 
 	return -EIO;
 }
 static int tbs5530_frontend_m88rs6060_attach(struct dvb_usb_adapter *adap)
 {
 	struct dvb_usb_device *d = adap->dev;
+	struct tbs5530_state *st = d->priv;
 	struct i2c_client *client;
 	struct i2c_board_info info;
 	struct m88rs6060_cfg m88rs6060_config;
@@ -247,37 +243,47 @@ static int tbs5530_frontend_m88rs6060_attach(struct dvb_usb_adapter *adap)
 	m88rs6060_config.demod_adr = 0x69;
 	m88rs6060_config.tuner_adr = 0x2c;
 	m88rs6060_config.repeater_value = 0x11;
-	m88rs6060_config.read_properties = NULL;
-	m88rs6060_config.write_properties  = NULL;
 
 	memset(&info, 0, sizeof(struct i2c_board_info));
-	strlcpy(info.type, "m88rs6060", I2C_NAME_SIZE);
+	strscpy(info.type, "m88rs6060", I2C_NAME_SIZE);
 	info.addr = 0x69;
 	info.platform_data = &m88rs6060_config;
 	request_module(info.type);
 	client = i2c_new_client_device(&d->i2c_adap,&info);
-	if(client ==NULL || client->dev.driver == NULL)
-				return -ENODEV;
-	if (!try_module_get(client->dev.driver->owner)) {
-			i2c_unregister_device(client);
-			return -ENODEV;
+	if (!i2c_client_has_driver(client)) {
+		i2c_unregister_device(client);	/* no-op for an ERR_PTR */
+		return -ENODEV;
 	}
-
-
+	if (!try_module_get(client->dev.driver->owner)) {
+		i2c_unregister_device(client);
+		return -ENODEV;
+	}
+	st->i2c_client_demod = client;
 
 	buf[0] = 0;
 	buf[1] = 0;
-	tbs5530_op_rw(d->udev, 0xb7, 0, 0,
-			buf, 2, tbs5530_WRITE_MSG);
+	if (tbs5530_op_rw(d->udev, 0xb7, 0, 0,
+			buf, 2, tbs5530_WRITE_MSG) != 2)
+		goto err_bridge;
 	buf[0] = 8;
 	buf[1] = 1;
-	tbs5530_op_rw(d->udev, 0x8a, 0, 0,
-			buf, 2, tbs5530_WRITE_MSG);
+	if (tbs5530_op_rw(d->udev, 0x8a, 0, 0,
+			buf, 2, tbs5530_WRITE_MSG) != 2)
+		goto err_bridge;
 	msleep(10);
 
-	strlcpy(adap->fe_adap[1].fe->ops.info.name,d->props.devices[0].name,52);
-	strcat(adap->fe_adap[1].fe->ops.info.name," DVB-S/S2/S2X");
+	scnprintf(adap->fe_adap[1].fe->ops.info.name,
+		  sizeof(adap->fe_adap[1].fe->ops.info.name),
+		  "%.51s DVB-S/S2/S2X", d->props.devices[0].name);
 	return 0;
+
+err_bridge:
+	err("bridge power-up failed");
+	module_put(client->dev.driver->owner);
+	i2c_unregister_device(client);
+	st->i2c_client_demod = NULL;
+	adap->fe_adap[1].fe = NULL;
+	return -EIO;
 }
 static struct usb_device_id tbs5530_table[] = {
 	{USB_DEVICE(0x734c, 0x5530)},
@@ -414,10 +420,32 @@ static int tbs5530_probe(struct usb_interface *intf,
 	return -ENODEV;
 }
 
+static void tbs5530_disconnect(struct usb_interface *intf)
+{
+	struct dvb_usb_device *d = usb_get_intfdata(intf);
+	struct module *demod_owner = NULL;
+
+	/*
+	 * frontend_attach() pinned the demod module. The i2c client itself is
+	 * removed by the i2c core when dvb_usb_device_exit() deletes the
+	 * adapter, so the reference may only be dropped after that.
+	 */
+	if (d && d->priv) {
+		struct tbs5530_state *st = d->priv;
+
+		if (st->i2c_client_demod && st->i2c_client_demod->dev.driver)
+			demod_owner = st->i2c_client_demod->dev.driver->owner;
+	}
+
+	dvb_usb_device_exit(intf);
+
+	module_put(demod_owner);
+}
+
 static struct usb_driver tbs5530_driver = {
 	.name = "tbs5530",
 	.probe = tbs5530_probe,
-	.disconnect = dvb_usb_device_exit,
+	.disconnect = tbs5530_disconnect,
 	.id_table = tbs5530_table,
 };
 
