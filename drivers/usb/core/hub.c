@@ -3720,6 +3720,45 @@ static int finish_port_resume(struct usb_device *udev)
 }
 
 /*
+ * A SuperSpeed device can show up on its USB 2.0 port after suspend and
+ * needs a reset there to retry SuperSpeed. The port peers are not reliable
+ * without location data, so reset every port with an unknown connection.
+ */
+static void hub_reset_usb2_fallback(struct usb_device *udev)
+{
+	struct usb_hcd *hcd = bus_to_hcd(udev->bus)->shared_hcd;
+	struct usb_device *hdev;
+	struct usb_hub *hub;
+	u16 portstatus, portchange;
+	int port1;
+
+	if (!hcd || udev->parent->parent)
+		return;
+
+	hdev = hcd->self.root_hub;
+	hub = usb_hub_to_struct_hub(hdev);
+	if (!hub)
+		return;
+
+	device_pm_wait_for_dev(&udev->dev, &hdev->dev);
+
+	for (port1 = 1; port1 <= hdev->maxchild; port1++) {
+		if (hub->ports[port1 - 1]->child ||
+		    test_bit(port1, hub->removed_bits) ||
+		    usb_hub_port_status(hub, port1, &portstatus, &portchange) ||
+		    !(portstatus & USB_PORT_STAT_CONNECTION))
+			continue;
+
+		/* a USB 2.0 device answers at address 0 until its port is off */
+		mutex_lock(hcd->address0_mutex);
+		set_port_feature(hdev, port1, USB_PORT_FEAT_RESET);
+		msleep(HUB_ROOT_RESET_TIME);
+		usb_clear_port_feature(hdev, port1, USB_PORT_FEAT_ENABLE);
+		mutex_unlock(hcd->address0_mutex);
+	}
+}
+
+/*
  * There are some SS USB devices which take longer time for link training.
  * XHCI specs 4.19.4 says that when Link training is successful, port
  * sets CCS bit to 1. So if SW reads port status before successful link
@@ -3863,9 +3902,15 @@ int usb_port_resume(struct usb_device *udev, pm_message_t msg)
 		msleep(10);
 	}
 
-	if (udev->persist_enabled)
+	if (udev->persist_enabled) {
+		if (!PMSG_IS_AUTO(msg) && status == 0 && udev->reset_resume &&
+		    hub_is_superspeed(hub->hdev) &&
+		    !(portstatus & USB_PORT_STAT_CONNECTION))
+			hub_reset_usb2_fallback(udev);
+
 		status = wait_for_connected(udev, hub, port1, &portchange,
 				&portstatus);
+	}
 
 	status = check_port_resume_type(udev,
 			hub, port1, status, portchange, portstatus);
